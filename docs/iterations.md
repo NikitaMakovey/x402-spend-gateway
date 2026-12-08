@@ -119,7 +119,7 @@
 8. Отменённый мандат или ошибка продавца → `cancelAuthorization`, intent `cancelling`. Void проводим после того, как событие `AuthorizationCanceled` стало finalized.
 9. Индексатор (И4) пишет `AuthorizationUsed`/`Transfer` в staging. Сверщик ищет `onchain_no_intent`, `posted_not_onchain`, `stuck_submitted`, `wallet_balance_drift`, а для каналов ещё `channel_overclaim`.
 
-### Учёт batch-settlement (ADR-0006, до R2)
+### Учёт batch-settlement (ADR-0007, до R2)
 - **Deposit:** `wallet → escrow:{channel}`. Это не трата: отдельный лимит на escrow, дневной лимит его не уменьшает.
 - **Voucher:** gateway хранит свой high-water mark подписанного потолка `max_claimable` по каналу. Значению `chargedCumulativeAmount` от продавца не доверяем. Hold равен приросту потолка, дневной лимит считается по приростам.
 - **Claim/settle onchain:** post `escrow → expense:{origin}` на величину `totalClaimed`.
@@ -232,10 +232,19 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
   - nightly-джоба на форке Amoy, пополнение USDC через impersonate или `setStorageAt`, таймбокс 4 часа;
   - read-only сборщик `finalized`/`latest` на mainnet Polygon для данных к посту;
   - **upstream:** draft PR с v2 default asset для `eip155:80002` (сейчас там только v1-запись `polygon-amoy`, проверено) и тестом, который сверяет `name()/version()` всех default assets с цепочкой. Changie-фрагмент, раздел AI disclosure.
-- **DoD.** e2e на anvil переводит 0.01 USDC и сверяет балансы. PR открыт как draft.
+- **DoD.** e2e на локальной цепи переводит 0.01 USDC и сверяет балансы. PR открыт как draft.
+  - Принятое отклонение: локальная цепь — go-ethereum simulated backend вместо anvil (ADR-0003).
+  - Changie-фрагмент не нужен: v2-запись Amoy уже в `main` (со своим фрагментом `added-20261202-evm-testnet-usdc-defaults`), а наш PR меняет только тесты. Upstream `go/CONTRIBUTING.md`, раздел Changelog: «Pure refactors, tests, or build/CI-only changes typically do not require a fragment».
 - **Демо (не блокирует итерацию).** Ручной прогон на Amoy через Polygon facilitator, tx hash в README.
 - **Риски.** Faucet или Amoy RPC недоступны. Для демо берём `polygon-amoy-bor-rpc.publicnode.com`, а `rpc-amoy.polygon.technology` не годится: на нём не работает `eth_call`.
 - **Пост 1 (devlog).** «Amoy USDC EIP-712 domain = "USDC", mainnet = "USD Coin": почему ваш x402 на Amoy молча падает».
+- **Статус (2026-12-09).**
+  - [x] `examples/seller`, `examples/agent` на SDK. Агент подписывает только EIP-3009 (Permit2 и другие методы отклоняются) и только когда `extra.name/version` совпадают с закреплённым доменом. Окно подписи (`maxTimeoutSeconds`) не больше 300 с. CLI платит в одной сети, по умолчанию Amoy.
+  - [x] Локальная цепь в CI: вместо anvil используется go-ethereum simulated backend с EIP-3009-моком `"USDC"/"2"` и mock facilitator на SDK (ADR-0003). e2e переводит 0.01 USDC, сверяет балансы, `authorizationState` и события, проверяет отказ на replay и на изменённый платёж. Все onchain-отказы мока (срок, домен, chain id, подписант, high-s, `v`, повтор, EIP-1271) покрыты прямыми вызовами контракта.
+  - [x] `cmd/finality-probe` (CSV, проверка `eth_chainId`).
+  - [ ] Nightly на форке Amoy: отложено (ADR-0003).
+  - [~] Upstream: v2-запись `eip155:80002` уже есть в `main` фонда (после v2.33.0). Тест на onchain-сверку `name()/version()` подготовлен локально (ветка `test/evm-default-assets-eip712-onchain`, без changie-фрагмента, см. DoD). **Draft PR ещё не открыт, поэтому DoD И1 не закрыт.** PR открывает человек после ручного прогона.
+  - [ ] Демо на Amoy с tx hash в README.
 
 ### R1. Rust: верификатор batch-settlement, минимальная версия (11 дек – 4 янв, 3–5 ч/нед)
 - **Цель.** Ядро paychannels, готовое к отклику.
@@ -272,7 +281,7 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
   - тест на чужой домен или asset;
   - SSRF-тест на `169.254.169.254` и localhost;
   - тест «упал после hold»;
-  - ADR-0003 (ledger hold/post/void, идемпотентность).
+  - ADR-0004 (ledger hold/post/void, идемпотентность).
 - **Демо.** `curl` через прокси и SQL-выборка проводок.
 - **Риски.** Застрять в абстракциях ledger. Образцы: pgledger и TigerBeetle pending/post/void.
 
@@ -283,7 +292,7 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
   - версии политик;
   - admin API на отдельном порту, approve/reject через CLI;
   - мандат хранит `requirements_hash`, а при повторе после approve политику проверяем заново;
-  - ADR-0004 (off-chain политика против session keys и ERC-7710).
+  - ADR-0005 (off-chain политика против session keys и ERC-7710).
 - **DoD:**
   - race-тест: 100 горутин, 0 overspend;
   - табличные тесты правил;
@@ -308,7 +317,7 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
   - staging нефинализированных блоков с проверкой `parent_hash`;
   - сверщик с `wallet_balance_drift` (`balanceOf@finalized`);
   - отчёт в JSON и CLI;
-  - ADR-0005 (финальность по тегу `finalized`).
+  - ADR-0006 (финальность по тегу `finalized`).
 - **DoD:**
   - тест на anvil с `anvil_reorg`: откатывается только нефинализированный staging, ledger не меняется. Тег `finalized` в anvil задаётся через `--slots-in-an-epoch` (проверить в текущей версии anvil);
   - остановка финализации тестируется через фейковый `HeadSource`;
@@ -317,7 +326,7 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
 - **Пост 2.** Финальность и остановки milestones на Polygon PoS, на данных сборщика из И1.
 
 ### R2. Rust hub, урезанный (февраль, недели 1–2)
-- **Предусловия.** R1 готов, ADR-0006 «учёт каналов» написан.
+- **Предусловия.** R1 готов, ADR-0007 «учёт каналов» написан.
 - **Состав:**
   - axum-hub как seller и facilitator `batch-settlement`;
   - high-water mark в Postgres, атомарный claim с блокировкой канала;
@@ -413,7 +422,7 @@ x402-spend-gateway/
 |---|---|---|
 | Дедлайн paychannels 2027-01-05, Rust ещё изучается | Высокое | Заявка до 15 дек на Go-опыте, R1 параллельно, follow-up после. Rust-роль — бонус |
 | Есть ли открытая Go/Payments-вакансия Polygon | Высокое | Проверить в И0. Если её нет, держать фокус на ролях Payments у Polygon и похожих компаний |
-| Custodial off-chain gateway идёт против onchain-модели OMS | Среднее | ADR-0002/0004, позиционирование как слой учёта и сверки, session keys в стретче |
+| Custodial off-chain gateway идёт против onchain-модели OMS | Среднее | ADR-0002/0005, позиционирование как слой учёта и сверки, session keys в стретче |
 | SDK выходит примерно раз в неделю, версии в источниках расходятся (2.13/2.28/2.33) | Среднее | Закрепить через `go list -m -versions`, обновляться осознанно |
 | Нестабильность Amoy (RPC, faucet, facilitator) | Среднее | CI на чистом anvil, Amoy только в nightly и демо |
 | ~~Задеплоен ли `x402BatchSettlement` на Amoy~~ | Снят | Проверено 2026-12-08: `eth_getCode` на Amoy возвращает код |

@@ -33,9 +33,13 @@ const (
 	PolygonAmoy    x402.Network = "eip155:80002"
 )
 
-// DefaultAssets is the built-in allowlist. Note the domain name differs
-// between Amoy ("USDC") and mainnet ("USD Coin").
-var DefaultAssets = []Asset{
+// Allowlist is a set of (network, asset) pairs with pinned EIP-712 domains.
+type Allowlist []Asset
+
+// DefaultAssets is the built-in production allowlist. Note the domain name
+// differs between Amoy ("USDC") and mainnet ("USD Coin"). Tests that need a
+// local token build their own Allowlist instead of mutating this one.
+var DefaultAssets = Allowlist{
 	{
 		Network:  PolygonAmoy,
 		Address:  "0x41e94eb019c0762f9bfcf9fb1e58725bfb0e7582",
@@ -74,11 +78,17 @@ func FromEnv() (Config, error) {
 	return c, nil
 }
 
-// LookupAsset finds an allowlisted asset. An empty address matches any asset
-// on the network.
+// LookupAsset finds an asset in DefaultAssets. An empty address matches any
+// asset on the network.
 func LookupAsset(network x402.Network, address string) (Asset, bool) {
+	return DefaultAssets.Lookup(network, address)
+}
+
+// Lookup finds an allowlisted asset. An empty address matches any asset on
+// the network. Address comparison is case-insensitive.
+func (l Allowlist) Lookup(network x402.Network, address string) (Asset, bool) {
 	address = strings.ToLower(address)
-	for _, a := range DefaultAssets {
+	for _, a := range l {
 		if a.Network == network && (address == "" || a.Address == address) {
 			return a, true
 		}

@@ -34,3 +34,13 @@ func TestFromEnvRejectsUnknownNetwork(t *testing.T) {
 		t.Fatal("expected error for unsupported network")
 	}
 }
+
+func TestAllowlistIsolatedFromDefaults(t *testing.T) {
+	local := Allowlist{{Network: "eip155:1337", Address: "0x00000000000000000000000000000000000000aa", Decimals: 6, Domain: EIP712Domain{Name: "USDC", Version: "2"}}}
+	if _, ok := local.Lookup("eip155:1337", "0x00000000000000000000000000000000000000AA"); !ok {
+		t.Fatal("local allowlist lookup failed")
+	}
+	if _, ok := LookupAsset("eip155:1337", ""); ok {
+		t.Fatal("local asset leaked into DefaultAssets")
+	}
+}

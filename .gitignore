@@ -9,3 +9,5 @@ keys/
 .idea/
 .vscode/
 .DS_Store
+# finality-probe output (cmd/finality-probe)
+finality*.csv
