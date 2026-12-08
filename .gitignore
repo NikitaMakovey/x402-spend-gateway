@@ -11,3 +11,7 @@ keys/
 .DS_Store
 # finality-probe output (cmd/finality-probe)
 finality*.csv
+# gateway signer secrets
+*.key
+keystore*.json
+*.password

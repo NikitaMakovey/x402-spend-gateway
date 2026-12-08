@@ -13,7 +13,10 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+      # ubuntu-latest has docker: Postgres-backed tests must run, not skip.
       - run: go test -race -count=1 ./...
+        env:
+          SPENDGATE_REQUIRE_DB: "1"
   lint:
     runs-on: ubuntu-latest
     steps:

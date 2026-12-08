@@ -7,12 +7,15 @@ import (
 	"context"
 	"crypto/ecdsa"
 	_ "embed"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -62,6 +65,8 @@ type Chain struct {
 	Token  common.Address
 	USDC   *mockusdc.MockUSDC3009
 	Domain config.EIP712Domain
+
+	miner *autoMiner
 }
 
 type options struct {
@@ -119,7 +124,8 @@ func New(tb testing.TB, opts ...Option) *Chain {
 
 	c.Backend = simulated.NewBackend(alloc, withChainID(c.ChainID))
 	tb.Cleanup(func() { _ = c.Backend.Close() })
-	c.Client = &autoMiner{Client: c.Backend.Client(), backend: c.Backend}
+	c.miner = &autoMiner{Client: c.Backend.Client(), backend: c.Backend}
+	c.Client = c.miner
 
 	auth, err := bind.NewKeyedTransactorWithChainID(c.Deployer.Key, c.ChainID)
 	if err != nil {
@@ -147,6 +153,61 @@ func (c *Chain) Asset() config.Asset {
 		Address:  strings.ToLower(c.Token.Hex()),
 		Decimals: 6,
 		Domain:   c.Domain,
+	}
+}
+
+// FinalizedEvery is how often the simulated beacon finalizes: block n is
+// final once the head reaches the next multiple of 32 (the "finalized" tag
+// then points at it).
+const FinalizedEvery = 32
+
+// Finalize mines empty blocks until the "finalized" tag reaches the current
+// head, and returns the finalized block number.
+func (c *Chain) Finalize(tb testing.TB) uint64 {
+	tb.Helper()
+	c.miner.mu.Lock()
+	defer c.miner.mu.Unlock()
+	head, err := c.Backend.Client().BlockNumber(context.Background())
+	if err != nil {
+		tb.Fatalf("testchain: block number: %v", err)
+	}
+	for head%FinalizedEvery != 0 {
+		c.Backend.Commit()
+		head++
+	}
+	return head
+}
+
+// CallContractAtHash runs eth_call at the block with the given hash
+// (EIP-1898), as finality.Poller requires. simulated.Client does not expose
+// it, but the ethclient behind it does.
+func (c *Chain) CallContractAtHash(ctx context.Context, msg ethereum.CallMsg, blockHash common.Hash) ([]byte, error) {
+	caller, ok := c.Backend.Client().(interface {
+		CallContractAtHash(context.Context, ethereum.CallMsg, common.Hash) ([]byte, error)
+	})
+	if !ok {
+		return nil, errors.New("testchain: simulated client cannot call at a block hash")
+	}
+	return caller.CallContractAtHash(ctx, msg, blockHash)
+}
+
+// Mine mines n empty blocks.
+func (c *Chain) Mine(n int) {
+	c.miner.mu.Lock()
+	defer c.miner.mu.Unlock()
+	for range n {
+		c.Backend.Commit()
+	}
+}
+
+// AdjustTime mines an empty block d later than the head; following blocks
+// keep the shifted clock.
+func (c *Chain) AdjustTime(tb testing.TB, d time.Duration) {
+	tb.Helper()
+	c.miner.mu.Lock()
+	defer c.miner.mu.Unlock()
+	if err := c.Backend.AdjustTime(d); err != nil {
+		tb.Fatalf("testchain: adjust time: %v", err)
 	}
 }
 

@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestLookupAsset(t *testing.T) {
 	tests := []struct {
@@ -43,4 +46,66 @@ func TestAllowlistIsolatedFromDefaults(t *testing.T) {
 	if _, ok := LookupAsset("eip155:1337", ""); ok {
 		t.Fatal("local asset leaked into DefaultAssets")
 	}
+}
+
+func TestFromEnv(t *testing.T) {
+	for _, k := range []string{"HTTP_ADDR", "DATABASE_URL", "NETWORK", "RPC_URL", "AMOY_RPC", "SIGNER_KEY_FILE",
+		"SIGNER_KEYSTORE_FILE", "SIGNER_KEYSTORE_PASSWORD_FILE", "MIGRATE_ON_START", "MAX_TIMEOUT_SECONDS",
+		"POLL_INTERVAL", "RECOVERY_AFTER", "FINALITY_DEPTH", "EGRESS_PORTS"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("AMOY_RPC", "https://amoy.example")
+	t.Setenv("MIGRATE_ON_START", "true")
+	t.Setenv("MAX_TIMEOUT_SECONDS", "60")
+	t.Setenv("POLL_INTERVAL", "2s")
+	t.Setenv("FINALITY_DEPTH", "12")
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RPCURL != "https://amoy.example" || !c.MigrateOnStart || c.MaxTimeout.Seconds() != 60 ||
+		c.PollInterval.Seconds() != 2 || c.FinalityDepth != 12 || c.RecoveryAfter.Minutes() != 2 {
+		t.Fatalf("config = %+v", c)
+	}
+	// Loopback by default: the agent API is plain HTTP with bearer keys.
+	if c.HTTPAddr != "127.0.0.1:8080" || !slices.Equal(c.EgressPorts, []uint16{443}) {
+		t.Fatalf("defaults: addr %q, egress ports %v", c.HTTPAddr, c.EgressPorts)
+	}
+	t.Setenv("EGRESS_PORTS", "443, 8443")
+	if c, err := FromEnv(); err != nil || !slices.Equal(c.EgressPorts, []uint16{443, 8443}) {
+		t.Fatalf("EGRESS_PORTS: %v, %v", c.EgressPorts, err)
+	}
+	t.Setenv("EGRESS_PORTS", "")
+	if al := c.Allowlist(); len(al) != 1 || al[0].Network != PolygonAmoy {
+		t.Fatalf("allowlist = %+v", al)
+	}
+	t.Setenv("RPC_URL", "https://rpc.example")
+	if c, _ := FromEnv(); c.RPCURL != "https://rpc.example" {
+		t.Fatalf("RPC_URL should win over AMOY_RPC: %q", c.RPCURL)
+	}
+
+	for k, v := range map[string]string{
+		"MAX_TIMEOUT_SECONDS": "0", "POLL_INTERVAL": "soon", "MIGRATE_ON_START": "maybe", "FINALITY_DEPTH": "-1",
+		"EGRESS_PORTS": "443,70000",
+	} {
+		t.Run(k, func(t *testing.T) {
+			t.Setenv(k, v)
+			if _, err := FromEnv(); err == nil {
+				t.Fatalf("%s=%s accepted", k, v)
+			}
+		})
+	}
+	t.Run("both key sources", func(t *testing.T) {
+		t.Setenv("SIGNER_KEY_FILE", "/k")
+		t.Setenv("SIGNER_KEYSTORE_FILE", "/ks")
+		if _, err := FromEnv(); err == nil {
+			t.Fatal("accepted two key sources")
+		}
+	})
+	t.Run("keystore without password", func(t *testing.T) {
+		t.Setenv("SIGNER_KEYSTORE_FILE", "/ks")
+		if _, err := FromEnv(); err == nil {
+			t.Fatal("accepted a keystore without a password file")
+		}
+	})
 }

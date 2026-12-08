@@ -1,18 +1,95 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
+
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethclient"
+
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/gateway"
 )
 
 func TestHealthz(t *testing.T) {
 	rec := httptest.NewRecorder()
-	newMux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	gateway.Healthz(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	if got := rec.Body.String(); got != `{"status":"ok"}` {
 		t.Fatalf("body = %s", got)
+	}
+}
+
+func TestRunRejectsBadInvocations(t *testing.T) {
+	for _, k := range []string{"DATABASE_URL", "RPC_URL", "AMOY_RPC", "SIGNER_KEY_FILE", "SIGNER_KEYSTORE_FILE", "NETWORK"} {
+		t.Setenv(k, "")
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, tt := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"bogus"}, "unknown command"},
+		{nil, "RPC_URL is required"},
+		{[]string{"migrate"}, "DATABASE_URL is required"},
+		{[]string{"agent-create"}, "-name is required"},
+		{[]string{"agent-create", "-name", "bot"}, "SIGNER_KEY_FILE or SIGNER_KEYSTORE_FILE is required"},
+		{[]string{"fund", "-amount", "0", "-ref", "x"}, "positive integer"},
+		{[]string{"fund", "-amount", "10"}, "-ref is required"},
+	} {
+		err := run(tt.args, &bytes.Buffer{}, log)
+		if err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("run(%q) = %v, want %q", tt.args, err, tt.want)
+		}
+	}
+}
+
+// RPC provider URLs carry API keys in the path or query, and net/http quotes
+// the URL in its errors. Every error the gateway gets from the RPC client
+// (and logs on every failed poller tick) has the URL reduced to its host.
+func TestRPCErrorsDoNotLeakURL(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close() // nothing listens: every call fails with a dial error
+	const pathKey, queryKey = "s3cr3tPathKey", "s3cr3tQueryKey"
+	rawURL := "http://" + addr + "/v2/" + pathKey + "?apikey=" + queryKey
+
+	c, err := ethclient.DialContext(t.Context(), rawURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	r := &rpcClient{c: c, url: rawURL}
+	_, err1 := r.HeaderByNumber(t.Context(), nil)
+	_, err2 := r.CallContractAtHash(t.Context(), ethereum.CallMsg{}, common.Hash{})
+	_, err3 := r.ChainID(t.Context())
+	for _, err := range []error{err1, err2, err3} {
+		if err == nil {
+			t.Fatal("call to a closed port succeeded")
+		}
+		msg := fmt.Sprint(err, " ", fmt.Errorf("finality: %w", err))
+		if strings.Contains(msg, pathKey) || strings.Contains(msg, queryKey) {
+			t.Fatalf("RPC error leaks the URL: %s", msg)
+		}
+		if !strings.Contains(msg, addr) {
+			t.Fatalf("RPC error lost the host: %s", msg)
+		}
+	}
+	if !errors.As(err1, new(*url.Error)) {
+		t.Fatalf("redacted error lost its cause: %T", err1)
 	}
 }

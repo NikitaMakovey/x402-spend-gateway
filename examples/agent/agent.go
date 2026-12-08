@@ -16,11 +16,11 @@ import (
 
 	x402 "github.com/x402-foundation/x402/go/v2"
 	x402http "github.com/x402-foundation/x402/go/v2/http"
-	"github.com/x402-foundation/x402/go/v2/mechanisms/evm"
 	exactclient "github.com/x402-foundation/x402/go/v2/mechanisms/evm/exact/client"
 	evmsigners "github.com/x402-foundation/x402/go/v2/signers/evm"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/config"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/requirements"
 )
 
 const maxBodyBytes = 1 << 20
@@ -131,53 +131,14 @@ func (a *Agent) Get(ctx context.Context, url string) (*Result, error) {
 // extra.name/extra.version equal the pinned EIP-712 domain, the transfer method
 // is EIP-3009 (extra.assetTransferMethod absent or "eip3009"; "permit2" would
 // sign Permit2 typed data under another domain) and the payment flow is the
-// plain authorization flow.
+// plain authorization flow. The rules live in internal/requirements, shared
+// with the gateway.
 func PinnedDomainPolicy(allow config.Allowlist) x402.PaymentPolicy {
-	return func(reqs []x402.PaymentRequirementsView) []x402.PaymentRequirementsView {
-		var out []x402.PaymentRequirementsView
-		for _, r := range reqs {
-			if r.GetAsset() == "" { // Lookup treats "" as a wildcard
-				continue
-			}
-			a, ok := allow.Lookup(x402.Network(r.GetNetwork()), r.GetAsset())
-			if !ok {
-				continue
-			}
-			extra := r.GetExtra()
-			if !optionalStringIs(extra, "assetTransferMethod", string(evm.AssetTransferMethodEIP3009)) ||
-				!optionalStringIs(extra, "paymentFlow", string(x402.PaymentFlowAuthorization)) {
-				continue
-			}
-			name, _ := extra["name"].(string)
-			version, _ := extra["version"].(string)
-			if name == a.Domain.Name && version == a.Domain.Version {
-				out = append(out, r)
-			}
-		}
-		return out
-	}
+	return requirements.PinnedDomain(allow)
 }
 
 // MaxTimeoutPolicy drops requirements whose maxTimeoutSeconds (and so the
 // signature's validBefore - now) exceeds maxSeconds.
 func MaxTimeoutPolicy(maxSeconds int) x402.PaymentPolicy {
-	return func(reqs []x402.PaymentRequirementsView) []x402.PaymentRequirementsView {
-		var out []x402.PaymentRequirementsView
-		for _, r := range reqs {
-			if t := r.GetMaxTimeoutSeconds(); t > 0 && t <= maxSeconds {
-				out = append(out, r)
-			}
-		}
-		return out
-	}
-}
-
-// optionalStringIs reports whether extra[key] is absent or equal to want.
-func optionalStringIs(extra map[string]any, key, want string) bool {
-	v, ok := extra[key]
-	if !ok || v == nil {
-		return true
-	}
-	s, isString := v.(string)
-	return isString && s == want
+	return requirements.MaxTimeout(maxSeconds)
 }

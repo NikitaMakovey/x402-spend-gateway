@@ -1,4 +1,4 @@
-.PHONY: up down test lint build run contracts e2e
+.PHONY: up down test db-test migrate lint build run contracts e2e
 
 up:
 	docker compose up -d --wait
@@ -6,10 +6,27 @@ down:
 	docker compose down -v
 build:
 	go build -o bin/spendgate ./cmd/gateway
+# The binary reads only the environment: load .env (if present) first.
 run:
-	go run ./cmd/gateway
+	set -a; if [ -f .env ]; then . ./.env; fi; set +a; go run ./cmd/gateway
+# Postgres-backed tests start a throwaway container (testcontainers-go) per
+# package and skip without docker. SPENDGATE_TEST_DATABASE_URL=postgres://...
+# uses an existing server instead (a temporary database per package).
 test:
 	go test -race -count=1 ./...
+# Only the Postgres-backed packages; fails instead of skipping without a database.
+# RAPID_CHECKS=500 make db-test runs the ledger property test longer.
+DB_PKGS := ./internal/store/... ./internal/agents/... ./internal/intents/... ./internal/ledger/... ./internal/idempotency/... \
+	./internal/signer/... ./internal/finality/... ./internal/recovery/... ./test/e2e/...
+db-test:
+	SPENDGATE_REQUIRE_DB=1 go test -race -count=1 $(DB_PKGS)
+# Applies the embedded migrations to DATABASE_URL (e.g. after `make up`).
+GOOSE_VERSION := v3.30.2
+DATABASE_URL ?= postgres://spendgate:spendgate@localhost:5432/spendgate?sslmode=disable
+migrate:
+	go run github.com/pressly/goose/v3/cmd/goose@$(GOOSE_VERSION) -dir internal/store/migrations postgres "$(DATABASE_URL)" up
+# SDK-only payment e2e plus the gateway e2e (Postgres via docker; the gateway
+# tests skip without it unless SPENDGATE_REQUIRE_DB is set).
 e2e:
 	go test -race -count=1 -v ./test/e2e/
 # golangci-lint must be built with go >= go.mod's version; pinned to match CI.

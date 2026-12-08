@@ -284,6 +284,30 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
   - ADR-0004 (ledger hold/post/void, идемпотентность).
 - **Демо.** `curl` через прокси и SQL-выборка проводок.
 - **Риски.** Застрять в абстракциях ledger. Образцы: pgledger и TigerBeetle pending/post/void.
+- **Статус (2026-12-09).**
+  - [x] API key агента (`Authorization: Bearer` или `X-Agent-Key`, SHA-256, сравнение за постоянное время), отключённый агент → 403. Admin API в И3, на отдельном listener.
+  - [x] Egress guard (`internal/egress`): только HTTPS и только порт 443 (`EGRESS_PORTS`); IP проверяется в `net.Dialer.Control` после резолва (DNS rebinding закрыт); блок loopback/private/link-local/metadata/IPv4-mapped, IPv6 вне `2000::/3` и собственных адресов хоста; редиректы не выполняются; таймауты и лимит тела; ошибки агенту без адресов и деталей DNS/TLS; запрос с API-ключом gateway внутри отклоняется. Вместо CONNECT-прокси сделан JSON API `POST /v1/fetch`: через TLS-туннель gateway не увидел бы 402 (README, ADR-0004).
+  - [x] Нормализация и allowlist requirements (`internal/requirements`): только `exact`, EIP-3009, закреплённый домен, `maxTimeoutSeconds` ≤ потолка. Логика `PinnedDomainPolicy`/`MaxTimeoutPolicy` перенесена сюда из `examples/agent`.
+  - [x] `payment_intents`, state machine, `idempotency_keys` (422 на другой hash, 409 в процессе; после `validBefore` — `410 authorization_expired`, если подписи не было, и `409 payment_pending` до решения поллера, если была).
+  - [x] Свой `exact`-клиент: intent + hold + nonce/окно + принятый requirement в одной транзакции, потом подпись (I3); payload x402 v2 собирается из БД через типы SDK.
+  - [x] `signer.SignIntent` с ключом из файла или keystore (интерфейс `Key` под KMS). Typed data строится из БД и закреплённого домена (I10); подпись совпадает с подписью SDK байт в байт.
+  - [x] Ledger hold/post/void, триггер баланса по asset (часть A). БД сама связывает hold/post/void с intent (суммы, счета, состояние на COMMIT), подпись разрешает только для `authorized` с hold, не даёт дописывать проводки в закрытую транзакцию; все денежные транзакции идут в READ COMMITTED (`store.InTx`).
+  - [x] Поллер `authorizationState@finalized` (`internal/finality`): `eth_call` по хэшу финализированного блока (EIP-1898); post с `external_ref = eip3009:{chainId}:{from}:{nonce}` (I5), void при `finalized.ts ≥ validBefore` (I6); батчи по кругу, старые intent не блокируют новые. Simulated backend отдаёт тег `finalized` (каждый 32-й блок), поэтому тесты идут по настоящему тегу; `LatestMinus` оставлен для dev-цепей без тега.
+  - [x] Recovery-джоб: неподписанный hold старше `RECOVERY_AFTER` → void (выбрано void, а не подпись: ADR-0004); он же удаляет просроченные idempotency-ключи.
+  - [x] `docs/threat-model.md` пополнен.
+  - DoD:
+    - [x] property-тест: повтор с тем же ключом не создаёт новый nonce и второй hold (`TestGatewayRetriesProperty` на `rapid`: серии параллельных повторов, падение после hold/подписи/отправки, протухший lock; плюс `TestGatewayConcurrentRetriesPayOnce`: 2/8/16 параллельных повторов);
+    - [x] несбалансированная вставка отвергается (часть A);
+    - [x] `maxTimeoutSeconds` выше потолка (`TestGatewayRefusesMaxTimeoutAboveCap`);
+    - [x] чужой домен или asset (`TestGatewayRefusesForeignDomainOrAsset`);
+    - [x] SSRF на `169.254.169.254` и localhost (`TestGatewayEgressGuard`, `internal/egress`);
+    - [x] «упал после hold» (`TestGatewayCrashAfterHoldResumes`, `TestGatewayCrashAfterHoldRecoveryVoids`); остальные строки таблицы падений ADR-0004 тоже покрыты (`TestGatewayCrashAfterSignResendsSameSignature`, `TestGatewayCrashAfterSendSettlesOnce`, `TestGatewayPaymentNotDeliveredResends`, `TestGatewayRetryAfterWindowWaitsForFinality`);
+    - [x] ADR-0004.
+  - Ещё не сделано:
+    - пополнение кошелька в ledger пока ручное (`spendgate fund`), его заменит индексатор И4;
+    - квота или rate limit на `/v1/fetch` per agent — вместе с бюджетами в И3;
+    - `cancelAuthorization` и состояние `cancelling` откладываются до И3;
+    - демо на Amoy с реальной оплатой не прогонялось; проверены только `/healthz`, `eth_chainId` и отказы egress через публичный RPC.
 
 ### И3. Policy и мандаты (7–17 янв)
 - **Цель.** Лимиты и одобрение человеком.
