@@ -1,0 +1,446 @@
+# x402 Spend Gateway: разбор плана, архитектура, итерации, имя репозитория
+
+Дата: 2026-12-08. Факты о протоколе проверены по официальному репозиторию `x402-foundation/x402` (коммит `0e6e8c5`, 2026-10-15). Сеть Polygon проверял живыми запросами к RPC и facilitator. Всё, что проверить не удалось, помечено **(не проверено)**.
+
+---
+
+## 1. Краткий вердикт
+
+- **Тему оставляем, постановку меняем.** x402 на Polygon — реальный и живой продукт. Но главный пункт плана, «написать Go facilitator: проверка v2, EIP-3009, nonce, газ», уже реализован в официальном Go SDK `github.com/x402-foundation/x402/go/v2`. Писать его заново значит дублировать готовый код, и ревьюер это заметит.
+- **Новая постановка: Agent Spend Gateway на стороне покупателя.** Это политика расходов, мандаты, double-entry ledger, exactly-once и сверка ledger↔chain поверх SDK. Сейчас SDK умеет только ограничение на один платёж (`SpendControls`, потолок $1). Дневных лимитов, лимитов по контрагенту, мандатов, ledger и сверки в нём нет, это и есть ниша проекта.
+- **Policy на своём facilitator работать не будет.** Facilitator выбирает продавец, поэтому лимиты агента должны жить у покупателя, до подписи.
+- **Rust: реализация официальной схемы `batch-settlement`, а не свой канал.** Polygon нанимает Senior Rust Engineer «Agglayer + paychannels», приём заявок закрывается **2027-01-05**. Отсюда два шага: подать заявку на этой неделе и вести Rust параллельно с Go, а не в неделях 6–10.
+- **Режем:** свой facilitator (уходит в стретч), MCP как центр демо (остаётся небольшой слой), aggkit PR (явно откладываем).
+- **Срок реалистичен при 15–20 ч/нед**, если считать каждую итерацию примерно в 2 раза длиннее «полной недели» и не ставить крупных задач на праздники 24 дек – 2 янв.
+
+---
+
+## 2. Что в плане верно и что исправить
+
+### Верно
+- Тема совпадает с продуктом Polygon. Работают facilitators `https://x402.polygon.technology` (`eip155:137`) и `https://x402-amoy.polygon.technology` (`eip155:80002`). Есть Agent CLI с `x402-pay`. 2026-10-21 объявлены OMS spend controls (известно по вторичному источнику).
+- Ledger, идемпотентность, сверка с цепочкой и наблюдаемость показывают ETL и бэкенд-опыт сильнее, чем «ещё один контракт».
+- Threat model и замеры p50/p99 выделяют проект среди pet-проектов.
+- Совет «сначала проверь официальный Go» верный, и Go-реализация действительно нашлась.
+
+### Исправить (факты)
+
+| Утверждение плана | Реальность | Что делаем |
+|---|---|---|
+| «Протокол Coinbase и Cloudflare» | Репозиторий переехал в `github.com/x402-foundation/x402` (Linux Foundation, Apache-2.0). `coinbase/x402` теперь dev-fork. | Ссылаемся на фонд. |
+| Писать Go facilitator: verify v2, EIP-3009, nonce, газ | Всё это уже есть в SDK: `X402Facilitator`, `mechanisms/evm/exact/facilitator/eip3009.go` (EOA/1271/6492, Multicall `authorizationState`+`balanceOf`, симуляция), `PendingSettlementStore`, хуки с `Abort`. | Строим **поверх** SDK с закреплённой версией. Свой facilitator уходит в стретч. |
+| «MCP — твой AI-угол» | `go/mcp` в SDK есть (проверено: `client.go`, `server.go`). Он про продавца (платные MCP-инструменты) и автооплату. | Оставляем только тонкий слой wallet/budget-инструментов (`pay`, `get_budget`, `request_mandate`), без упора на него в демо. |
+| Лимиты агента как новинка | `SpendControls{MaxAmountPerPayment, AllowedAssets}` действует только на один платёж. В клиенте есть `BeforePaymentCreationHook` с `Abort/Reason` (проверено). | Дневные лимиты, лимиты по контрагенту, allowlist и мандаты строим сами. Upstream-идею «интерфейс SpendPolicy» вычёркиваем: хук уже есть. |
+| «Пост про реорги на Polygon PoS» | После Heimdall v2 milestones финальность наступает за 2–5 с. В замере `finalized` отставал на 1 блок. Реальный сбой — остановка milestones (сентябрь 2025, 10–15 минут, потом hard fork). | Пост: «Финальность, остановки milestones и сверка ledger↔chain на Polygon PoS», с **собственными данными** read-only индексатора mainnet. |
+| OMS «агентские платежи с лимитами» | В OMS лимиты проверяются **onchain** смарт-кошельком, и агент не может их поднять. Источник вторичный (stablecoininsider). | ADR-0002 прямо сравнивает off-chain и onchain enforcement. Gateway позиционируем как слой учёта, сверки и аудита плюс быстрые off-chain политики. |
+| Rust payment channel «своей конструкции» | В репозитории фонда уже есть схема `batch-settlement`: спецификация, контракт `x402BatchSettlement.sol`, Go-код. Адрес контракта — CREATE2-константа `0x4020074e9dF2ce1deE5A9C1b5c3f541D02a10003` (проверено в `constants.go`). | Rust реализует **официальную** спецификацию. Совместимость проверяем тест-векторами из Go-клиента. |
+| 12-недельный план, Rust в неделях 6–10 | Вакансия paychannels закрывается 2027-01-05. | Заявку подаём до 15 дек. Rust R1 идёт параллельно с И1–И2. |
+
+### Дыры в дизайне, которые нашли ревью (все принимаем)
+1. **Окно `validBefore` задаёт продавец.** SDK вычисляет `validBefore = now + requirements.MaxTimeoutSeconds` (`exact/client/scheme.go:264`, проверено). При `maxTimeoutSeconds = 30 дней` подпись живёт месяц. Исправление: жёсткий потолок 120–300 с в политике, окно считаем сами, с учётом минимума `validBefore ≥ now+6s` у facilitator.
+2. **Nonce генерирует SDK** (`evm.CreateNonce()`), а в `PaymentCreationContext` есть только `SelectedRequirements` (проверено). Записать nonce в той же транзакции, что и hold, через `X402Client` нельзя. Решение: свой `exact`-клиент (`SchemeNetworkClient`) поверх EIP-712-хелперов SDK. Typed data строится из строки intent в БД, nonce записывается **до** подписи.
+3. **Параметры подписи присылает продавец** (`asset`, `extra.name/version`, `network`). Нужен allowlist пар `(network, asset)` и EIP-712 домен из своего конфига: Amoy `"USDC"/"2"`, mainnet `"USD Coin"/"2"`. Если домен продавца не совпал с конфигом, отказ.
+4. **Лимит по `payTo` обходится сменой адреса.** Контрагент — это `origin` ресурса. Для origin из allowlist фиксируем список разрешённых `payTo`, а `resource.url` должен совпадать с реально запрошенным URL.
+5. **SSRF и MITM в egress-прокси.** Запрещаем приватные и link-local адреса после резолва, работаем только по HTTPS, редиректы не следуем или проверяем на каждом шаге, admin API держим на отдельном listener.
+6. **Ledger путал лимит и деньги, а post был оформлен как `payable`.** Post по модели TigerBeetle: `held → expense:{origin}`. Ledger моделирует хранение средств, бюджет — это проекция. Добавлено расхождение `wallet_balance_drift`.
+7. **Временный «post по `PAYMENT-RESPONSE`» в И2** противоречил инвариантам. Сразу делаем маленький поллер `authorizationState(from, nonce)` на блоке `finalized`.
+8. **Условие void:** `finalized.timestamp ≥ validBefore` **и** `authorizationState == false`. Плюс `cancelAuthorization` для досрочной отмены (состояние `cancelling`).
+9. **Мандат** одобряет нормализованные requirements: hash, `max_amount`, `origin`, `payTo`, `expires_at`. Если после одобрения продавец поменял условия, нужен новый мандат. Одобрить можно только через admin, MCP одобрять не умеет.
+10. **Batch-settlement ломает модель «hold = цена».** Нужен отдельный ADR про учёт каналов до R2 (раздел 4).
+
+### Что отклоняем или смягчаем
+- **«MCP целиком в стретч».** Отклоняем. MCP — это AI-угол кандидата, но он занимает 1–2 дня (stdio, 3 инструмента), а демо строится на денежных инвариантах.
+- **«Путь с session key смарт-аккаунта уже в И3».** Отклоняем по объёму: в И3 будет ADR со сравнением, реализация ERC-7710/session keys в стретче.
+- **«Signer отдельным процессом сразу».** Смягчаем: в MVP это пакет `signer` с узким API `SignIntent(intentID)`, который сам перечитывает intent из БД. Вынести его в отдельный процесс — стретч, а граница интерфейса уже готова.
+- **«Ядро проекта — Rust».** Отклоняем как переворот приоритетов. Go Payments остаётся основной целью, Rust-роль считаем бонусом, R1 и R2 идут параллельно.
+
+---
+
+## 3. Go и Rust
+
+| Компонент | Язык | Почему |
+|---|---|---|
+| Spend Gateway (egress-proxy, intents, state machine) | **Go** | Официальный SDK, язык платёжного бэкенда, сильная сторона кандидата |
+| Policy engine и мандаты | **Go** | Вызов в hot path, одна транзакция Postgres с ledger |
+| Ledger (double-entry) и идемпотентность | **Go** (pgx v5, sqlc, goose) | Транзакции, ограничения, регуляторный опыт |
+| Поллер финальности, индексатор, сверка | **Go** (go-ethereum) | Прямое продолжение ETL-опыта |
+| MCP (тонкий слой) | **Go** (`modelcontextprotocol/go-sdk` v1.x) | Один процесс или бинарь поверх API gateway |
+| **batch-settlement verifier и hub** | **Rust** (alloy 2.x, axum, tokio) | Совпадает с вакансией paychannels: off-chain проверка, учёт балансов, onchain settlement, proptest, fuzz, бенчмарки. В x402-rs есть только `exact`, так что это реальный пробел и кандидат на upstream |
+| Контракт | **Без своего Solidity** | Используем официальный `x402BatchSettlement.sol` по CREATE2-адресу |
+
+Связь Go и Rust идёт **через протокол x402**, без своего gRPC. Go gateway — клиент схемы `batch-settlement` через Go SDK, Rust hub — продавец и facilitator. Совместимость двух независимых реализаций — сильный аргумент.
+
+Чего на Rust не делаем: verifier через cgo/FFI и копию `exact` из x402-rs.
+
+**Репозитории.** Rust живёт в **отдельном** репозитории (создаётся в R1) со своим README, CI-бейджем, бенчмарками и именами, совместимыми с x402-rs. Так Rust-сигнал не теряется внутри Go-проекта. Репозитории связаны e2e-тестом через docker image hub.
+
+---
+
+## 4. Архитектура
+
+### Схема
+```
+            ┌──────────────── buyer side (наш продукт) ─────────────────┐
+ Agent ───► │ MCP (stdio) ──┐                                           │
+ (Claude)   │ HTTP egress ──┴► Spend Gateway                            │
+            │   ├ authn: agent API key  (admin API: отдельный порт/ключ)│
+            │   ├ egress guard: HTTPS-only, anti-SSRF, no redirects     │
+            │   ├ Policy engine ── Mandates (human approve via admin)   │
+            │   ├ Intent state machine + Idempotency-Key                │
+            │   ├ exact client (свой, на EIP-712 хелперах SDK)          │
+            │   ├ batch-settlement client (SDK) ── channel accounting   │
+            │   ├ Signer.SignIntent(intent_id) (keystore → KMS iface)   │
+            │   └ Ledger (Postgres, double-entry, hold/post/void)       │
+            │ Finality poller (authorizationState@finalized) → post/void│
+            │ Indexer (finalized) ─► Reconciler ─► recon_discrepancies  │
+            └───────────────────────┬───────────────────────────────────┘
+                                    │ PAYMENT-SIGNATURE (x402 v2)
+ Resource server (demo seller, SDK http/nethttp middleware)
+                                    │ /verify /settle
+ Facilitator: Polygon Amoy (exact) │ Rust hub (batch-settlement, отд. репо)
+                                    │
+ Polygon Amoy / anvil: USDC FiatToken v2 (EIP-3009), x402BatchSettlement
+```
+
+### Поток `exact`
+1. Агент шлёт `GET https://seller/x` в gateway с `Agent-Key` и `Idempotency-Key`.
+2. Egress guard проверяет схему, IP после резолва и allowlist origin.
+3. Продавец отвечает `402` + `PAYMENT-REQUIRED`. Gateway нормализует `accepts[]` и отбрасывает всё, что не входит в allowlist `(network, asset)`, не совпадает по EIP-712 домену с конфигом, просит `maxTimeoutSeconds` выше потолка или `payTo` вне списка для этого origin.
+4. **Одна транзакция БД** (порядок блокировок: budget → counterparty):
+   - `SELECT … FOR UPDATE` строки бюджета `(agent, period UTC)`;
+   - проверка политики: лимит на платёж, на день, на origin, allowlist URL, порог мандата;
+   - если сумма выше порога: `mandate(pending)`, intent переходит в `approval_required`, ответ `409 approval_required`;
+   - иначе: `intent(authorized, period_start, policy_version)`, ledger **hold** (pending), `authorizations(from, nonce, valid_after, valid_before)`. Nonce и окно генерируем **мы**.
+5. `Signer.SignIntent(intent_id)` перечитывает intent и сверяет typed data: `to`, `value`, `verifyingContract`, `chainId`, домен. Потом подписывает и сохраняет подпись.
+6. Gateway повторяет запрос с `PAYMENT-SIGNATURE`, intent переходит в `submitted`, ответ сохраняется в `idempotency_keys`.
+7. **Поллер финальности** читает `authorizationState(from, nonce)` на `finalized`:
+   - `true` → **post** (`held → expense:{origin}`, кошелёк уменьшается), intent `settled`;
+   - `false` и `finalized.timestamp ≥ validBefore` → **void**, intent `voided`.
+8. Отменённый мандат или ошибка продавца → `cancelAuthorization`, intent `cancelling`. Void проводим после того, как событие `AuthorizationCanceled` стало finalized.
+9. Индексатор (И4) пишет `AuthorizationUsed`/`Transfer` в staging. Сверщик ищет `onchain_no_intent`, `posted_not_onchain`, `stuck_submitted`, `wallet_balance_drift`, а для каналов ещё `channel_overclaim`.
+
+### Учёт batch-settlement (ADR-0006, до R2)
+- **Deposit:** `wallet → escrow:{channel}`. Это не трата: отдельный лимит на escrow, дневной лимит его не уменьшает.
+- **Voucher:** gateway хранит свой high-water mark подписанного потолка `max_claimable` по каналу. Значению `chargedCumulativeAmount` от продавца не доверяем. Hold равен приросту потолка, дневной лимит считается по приростам.
+- **Claim/settle onchain:** post `escrow → expense:{origin}` на величину `totalClaimed`.
+- **Refund и withdraw** возвращают остаток. Срок `withdrawDelay` отражаем в threat model.
+- **Инвариант:** `claimed ≤ signed_ceiling`.
+
+### Инварианты (каждый закрыт тестом)
+| # | Инвариант |
+|---|---|
+| I1 | Каждая `ledger_transaction` сбалансирована **по каждой паре `(asset, network)`**. Записи только добавляются (UPDATE/DELETE отозваны) |
+| I2 | `spent + held ≤ limit` для каждого бюджета, в том числе при 100 параллельных запросах |
+| I3 | Подписи без hold и без записанного nonce не бывает: nonce в БД появляется раньше подписи |
+| I4 | `UNIQUE(from, nonce)`. Повтор с тем же `Idempotency-Key` возвращает ту же подпись. Другой `request_hash` → 422. Повтор после `validBefore` → `expired` |
+| I5 | Post только по finalized-состоянию цепочки. `external_ref` уникален |
+| I6 | Void только если исполнение невозможно (`finalized.ts ≥ validBefore` ∧ `authorizationState=false`) или после finalized cancel |
+| I7 | Переходы intent идут только по state machine (`UPDATE … WHERE state=$expected`) |
+| I8 | Курсор finalized не убывает. Hash сохранённого finalized-блока совпадает с нодой, иначе авария. Если finalized стоит дольше N секунд, срабатывает алерт |
+| I9 | Ключ агента не даёт доступа к admin API (403). Агент не меняет свою политику |
+| I10 | Подписанные typed data равны intent из БД (`to`, `value`, `asset`, `chainId`, домен) |
+| I11 | `validBefore − now ≤ policy.max_window` |
+| I12 | По одному intent не бывает одновременно post и void |
+| I13 | Потолок по каналу не убывает. Hold по каналу равен `ceiling − claimed` |
+
+### Схема Postgres (набросок)
+```sql
+agents(id uuid pk, name, api_key_hash, wallet_address bytea unique, status, created_at)
+admin_keys(id, key_hash, created_at)
+policies(id, agent_id fk, version int, rules jsonb, active bool, created_at, unique(agent_id, version))
+  -- rules: per_payment_max, daily_max_usd, max_window_s, mandate_threshold,
+  --        allowed_assets[(network,asset)], origins[{origin, pay_to[], daily_max}]
+budgets(agent_id, period_start date /*UTC*/, spent numeric, held numeric, limit_amount numeric,
+        version int, pk(agent_id, period_start))          -- проекция, сверяется с ledger
+counterparty_usage(agent_id, period_start, origin text, spent, held, pk(agent_id, period_start, origin))
+mandates(id, agent_id, intent_id unique, requirements_hash bytea, max_amount, origin, pay_to,
+         status check in ('pending','approved','rejected','expired'),
+         decided_by, decided_at, expires_at)
+idempotency_keys(agent_id, key text, request_hash bytea, intent_id, response jsonb,
+                 locked_at, created_at, expires_at, pk(agent_id, key))
+payment_intents(id uuid pk, agent_id, resource_url, origin, scheme, network, asset, pay_to,
+                amount numeric(78,0), period_start date, policy_version int,
+                state check in ('created','approval_required','authorized','submitted',
+                                'settled','cancelling','voided','failed','expired'),
+                tx_hash bytea, created_at, updated_at)
+authorizations(intent_id pk fk, from_addr bytea, nonce bytea, valid_after bigint, valid_before bigint,
+               signature bytea null, unique(from_addr, nonce))
+ledger_accounts(id, code text unique,  -- wallet:{addr}, held:{agent}, escrow:{channel}, expense:{origin}, equity:funding
+                asset, network, normal_side check in ('debit','credit'))
+ledger_transactions(id uuid pk, intent_id null, kind check in ('fund','hold','post','void','deposit','claim','refund','adjust'),
+                    external_ref text unique, created_at)
+  -- unique(intent_id) where kind in ('post','void');  unique(intent_id) where kind='hold'
+ledger_entries(id bigserial, tx_id fk, account_id fk, direction check in ('debit','credit'),
+               amount numeric(78,0) check (amount > 0))
+  -- deferred constraint trigger: Σdebit = Σcredit per (tx_id, asset, network)
+channels(id bytea pk, agent_id, network, payer, receiver, deposited, signed_ceiling, claimed, status)  -- R2
+chain_blocks(chain_id, number, hash, parent_hash, finalized bool, pk(chain_id, number))       -- И4
+chain_events(chain_id, tx_hash, log_index, block_number, kind, authorizer, nonce, from_addr, to_addr, value,
+             pk(chain_id, tx_hash, log_index))
+indexer_cursor(chain_id pk, last_finalized_block, last_finalized_hash, updated_at)
+recon_runs(id, started_at, range_from, range_to, status)
+recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details jsonb, resolved_at)
+```
+Таблицы появляются в той итерации, где нужны: в И0 миграций нет, в И2 первые таблицы.
+
+---
+
+## 5. План итераций
+
+Бюджет времени **15–20 ч/нед**. 24 дек – 2 янв считаются половиной недели. Порог «можно показывать» — после И3 плюс MCP, примерно середина января.
+
+| Итерация | Сроки | Цель | Ключевой DoD |
+|---|---|---|---|
+| **И0** Bootstrap + заявка | 8–10 дек | Живой репозиторий, отклик | `make test` зелёный в CI, `/healthz`, ADR-0001/0002, заявка отправлена |
+| **И1** Walking skeleton + upstream | 11–20 дек | Первый платёж e2e на SDK | e2e на anvil: 0.01 USDC агент→продавец; draft PR про Amoy asset |
+| **R1** Rust verifier (min) | 11 дек – 4 янв, параллельно | Ядро paychannels | Тест-векторы от Go-клиента проходят Rust verifier, proptest зелёный |
+| **И2** Gateway core | 21 дек – 6 янв | Proxy, intents, ledger, exactly-once | Идемпотентность, I1/I3/I4/I5/I6/I10/I11 покрыты тестами |
+| **И3** Policy + мандаты | 7–17 янв | Лимиты и одобрение человеком | Race-тест на 100 горутинах без overspend, тест «цена выросла после approve → отказ», 403 на admin |
+| **И5** MCP (тонкий) | 18–20 янв | Агент платит через gateway | `InMemoryTransport`-тест, ручной прогон в Claude Code |
+| **И4** Индексатор + сверка | 21–31 янв | Независимая проверка по цепочке | 5 типов расхождений, тест на откат нефинализированного staging, тест на остановку finalized |
+| **R2** Rust hub (урезанный) | февр, нед. 1–2 | Быстрый путь | 1000 vouchers → 1 claim tx на anvil, ledger сходится |
+| **И7** Наблюдаемость + нагрузка + threat model | февр, нед. 3 | Цифры | p50/p99 для «много агентов» и «один агент», команда воспроизведения |
+| **И8** Публикация | февр, нед. 4 | Упаковка | `make demo` офлайн на anvil ≤5 мин, `v0.1.0`, посты |
+
+Свой facilitator (бывшая И6) удалён из основного плана и переходит в стретч.
+
+### И0. Bootstrap и заявка (8–10 дек)
+- **Цель.** Живой минимальный репозиторий и отправленные заявки.
+- **Состав:**
+  - `git init -b main`, подпись коммитов (SSH signing), Apache-2.0;
+  - `go.mod` с закреплённой версией SDK: сначала `go list -m -versions github.com/x402-foundation/x402/go/v2`, ожидается v2.33.x, но номер не проверен, источники расходятся;
+  - `cmd/gateway` с `/healthz`;
+  - `docker-compose.yml` только с Postgres;
+  - CI только для Go (lint и test);
+  - ADR-0001 (строим на SDK), ADR-0002 (buyer-side, off-chain против onchain enforcement);
+  - README с блоком статуса, без заглушек будущих каталогов.
+- **Вне кода:**
+  - подать заявку на Senior Rust (paychannels) с упором на Go, ETL и регулируемый домен, со ссылкой на репозиторий и план;
+  - выписать открытые Go/Payments-вакансии Polygon в приватный `hiring-map`;
+  - проверить `eth_getCode(0x4020074e…0003)` на Amoy;
+  - открыть issue в x402-rs о намерении реализовать `batch-settlement`.
+- **DoD.** CI зелёный, `curl /healthz` отвечает 200, заявка отправлена.
+- **Демо.** Бейдж CI.
+- **Риски.** Захочется «сразу всю раскладку». Каталоги создаём только вместе с кодом.
+
+### И1. Walking skeleton и первый upstream (11–20 дек)
+- **Цель.** Платёж `exact` end-to-end на SDK.
+- **Состав:**
+  - `examples/seller` на SDK `http/nethttp`, asset задан явно, `extra{name:"USDC",version:"2"}`;
+  - `examples/agent` на `X402Client`;
+  - в CI чистый anvil с задеплоенным FiatToken v2 или EIP-3009-моком, домен `"USDC"/"2"`, плюс mock facilitator на SDK;
+  - nightly-джоба на форке Amoy, пополнение USDC через impersonate или `setStorageAt`, таймбокс 4 часа;
+  - read-only сборщик `finalized`/`latest` на mainnet Polygon для данных к посту;
+  - **upstream:** draft PR с v2 default asset для `eip155:80002` (сейчас там только v1-запись `polygon-amoy`, проверено) и тестом, который сверяет `name()/version()` всех default assets с цепочкой. Changie-фрагмент, раздел AI disclosure.
+- **DoD.** e2e на anvil переводит 0.01 USDC и сверяет балансы. PR открыт как draft.
+- **Демо (не блокирует итерацию).** Ручной прогон на Amoy через Polygon facilitator, tx hash в README.
+- **Риски.** Faucet или Amoy RPC недоступны. Для демо берём `polygon-amoy-bor-rpc.publicnode.com`, а `rpc-amoy.polygon.technology` не годится: на нём не работает `eth_call`.
+- **Пост 1 (devlog).** «Amoy USDC EIP-712 domain = "USDC", mainnet = "USD Coin": почему ваш x402 на Amoy молча падает».
+
+### R1. Rust: верификатор batch-settlement, минимальная версия (11 дек – 4 янв, 3–5 ч/нед)
+- **Цель.** Ядро paychannels, готовое к отклику.
+- **Состав:**
+  - отдельный репозиторий, crate в стиле x402-rs (`x402-types`);
+  - alloy `sol!` типы voucher строго по `scheme_batch_settlement_evm.md`;
+  - EIP-712 hashing и recover;
+  - high-water mark по каналу, проверки ceiling, монотонности и replay;
+  - тест-векторы, подписанные официальным Go `batch-settlement/client`;
+  - proptest на монотонность.
+- **DoD.** Все Go-векторы проходят. Proptest на 10k случаев зелёный. Есть README.
+- **Позже, после 5 янв:** cargo-fuzz на декодер, criterion с per-core цифрой, описанием CPU и командой запуска, без прямого сравнения с 533k у Polygon.
+- **Демо.** `cargo test` и таблица векторов.
+- **Риски.** Rust ещё изучается, API alloy 2.x нужно сверять с docs.rs. Если R1 сорвётся, R2 не начинаем. Готовый R1 отправляем рекрутеру как follow-up.
+
+### И2. Gateway core (21 дек – 6 янв, половина нагрузки в праздники)
+- **Цель.** Egress-прокси с корректным учётом денег.
+- **Состав:**
+  - API key агента;
+  - egress guard (HTTPS, anti-SSRF, без редиректов);
+  - нормализация и allowlist requirements;
+  - `payment_intents` и state machine;
+  - `idempotency_keys` (422 на другой hash, `expired` после `validBefore`);
+  - свой `exact`-клиент: nonce и окно наши, nonce записывается до подписи;
+  - `signer.SignIntent` с keystore;
+  - ledger hold/post/void, триггер баланса по asset;
+  - поллер `authorizationState@finalized` для post и void;
+  - recovery-джоб для intent, где hold есть, а подписи нет: подписать тем же nonce или void;
+  - `docs/threat-model.md` пополняется угрозами, которые закрыла итерация.
+- **DoD:**
+  - property-тест: повтор с тем же ключом не создаёт новый nonce и не делает второй hold;
+  - несбалансированная вставка отвергается;
+  - тест на `maxTimeoutSeconds` выше потолка;
+  - тест на чужой домен или asset;
+  - SSRF-тест на `169.254.169.254` и localhost;
+  - тест «упал после hold»;
+  - ADR-0003 (ledger hold/post/void, идемпотентность).
+- **Демо.** `curl` через прокси и SQL-выборка проводок.
+- **Риски.** Застрять в абстракциях ledger. Образцы: pgledger и TigerBeetle pending/post/void.
+
+### И3. Policy и мандаты (7–17 янв)
+- **Цель.** Лимиты и одобрение человеком.
+- **Состав:**
+  - JSON-правила: на платёж, на день в UTC, на origin с закреплёнными `payTo`, allowlist URL, `max_window`, порог мандата;
+  - версии политик;
+  - admin API на отдельном порту, approve/reject через CLI;
+  - мандат хранит `requirements_hash`, а при повторе после approve политику проверяем заново;
+  - ADR-0004 (off-chain политика против session keys и ERC-7710).
+- **DoD:**
+  - race-тест: 100 горутин, 0 overspend;
+  - табличные тесты правил;
+  - сценарий «сверх порога → pending → approve → платёж проходит»;
+  - тест «цена выросла после approve → новый мандат»;
+  - тест «ключ агента на admin API → 403»;
+  - тест «смена payTo не обходит лимит origin».
+- **Демо.** GIF: агент упирается в лимит, человек одобряет.
+- **Риски.** Соблазн написать DSL. Остаёмся на JSON.
+
+### И5. MCP, тонкий слой (18–20 янв)
+- **Состав.** Инструменты `pay` (fetch через gateway), `get_budget`, `request_mandate` (одобрить не умеет), транспорт stdio. Версия go-sdk закреплена.
+- **DoD.** Тест через `InMemoryTransport`. Ручной прогон в Claude Code: агент упирается в лимит и запрашивает мандат.
+- **Риски.** Расползание объёма. Streamable HTTP переносим в стретч.
+
+### И4. Индексатор и сверка (21–31 янв)
+- **Цель.** Независимая проверка ledger по цепочке.
+- **Состав:**
+  - индексатор `AuthorizationUsed`, `AuthorizationCanceled`, `Transfer`;
+  - курсор только растёт и сверяет hash сохранённого finalized-блока;
+  - кворум из двух RPC (желательно);
+  - staging нефинализированных блоков с проверкой `parent_hash`;
+  - сверщик с `wallet_balance_drift` (`balanceOf@finalized`);
+  - отчёт в JSON и CLI;
+  - ADR-0005 (финальность по тегу `finalized`).
+- **DoD:**
+  - тест на anvil с `anvil_reorg`: откатывается только нефинализированный staging, ledger не меняется. Тег `finalized` в anvil задаётся через `--slots-in-an-epoch` (проверить в текущей версии anvil);
+  - остановка финализации тестируется через фейковый `HeadSource`;
+  - по тесту на каждый тип расхождения, включая специально внесённое.
+- **Демо (не блокирует).** Отчёт за сутки на Amoy.
+- **Пост 2.** Финальность и остановки milestones на Polygon PoS, на данных сборщика из И1.
+
+### R2. Rust hub, урезанный (февраль, недели 1–2)
+- **Предусловия.** R1 готов, ADR-0006 «учёт каналов» написан.
+- **Состав:**
+  - axum-hub как seller и facilitator `batch-settlement`;
+  - high-water mark в Postgres, атомарный claim с блокировкой канала;
+  - claim через официальный контракт на anvil, а на Amoy только если по CREATE2-адресу уже есть код;
+  - gateway выбирает `batch-settlement`, если он есть в `accepts[]`;
+  - таблица `channels` и проводки deposit/claim/refund.
+- **DoD:**
+  - 1000 vouchers через gateway дают 1 claim tx, ledger сходится, `claimed ≤ signed_ceiling`;
+  - proptest на рестарт hub между приёмом voucher и claim.
+- **В стретч:** settle, refund, работа на Amoy, upstream crate в x402-rs.
+- **Риски.** Live facilitator на Amoy объявляет только `exact`, поэтому e2e идёт только с нашим hub.
+
+### И7. Наблюдаемость, нагрузка, threat model (февраль, неделя 3)
+- **Состав:**
+  - OTel (otelhttp, otelpgx);
+  - Prometheus-метрики: intents по состоянию, отказы политики, отставание finalized, расхождения;
+  - Grafana в `deploy/`;
+  - k6 нагружает **gateway**, за ним mock-продавец и mock-facilitator, в двух сценариях: много агентов (масштабирование) и один агент (цена `FOR UPDATE`);
+  - отдельная цифра пропускной способности ledger (проводок в секунду);
+  - финальная вычитка threat model: replay, double-spend, компрометация ключа агента или gateway, злонамеренный продавец (окно, домен, payTo), SSRF, остановка финальности, off-chain против onchain, `withdrawDelay` у каналов.
+- **DoD.** Обе цифры в README с описанием железа, командой воспроизведения и пометкой «mock facilitator». Каждая угроза ссылается на тест или ADR.
+
+### И8. Публикация (февраль, неделя 4)
+- **Состав:**
+  - в первых 10 строках README: одна фраза о проекте, 5 инвариантов со ссылками на тесты, 2 цифры, ссылки на upstream PR и issue;
+  - видео на 2 минуты про денежные инварианты: 100 конкурентных запросов и 0 overspend, `kill -9` gateway без дублей проводок, сверщик ловит внесённое расхождение, 1000 vouchers и 1 claim;
+  - тег `v0.1.0`;
+  - всё публичное на английском.
+- **DoD.** `make demo` в офлайн-режиме на anvil поднимается за ≤5 мин из свежего клона.
+
+**Стретч:** свой facilitator (PG `PendingSettlementStore` через write-ahead raw tx, nonce manager, свой `FacilitatorEvmSigner`), upstream conformance suite `storetest.Run` для store-интерфейса, signer отдельным процессом, KMS, ERC-7710 и session keys, MCP streamable HTTP, aggkit PR.
+
+---
+
+## 6. Название репозитория
+
+| Кандидат | Плюсы | Минусы |
+|---|---|---|
+| `x402-spend-gateway` | Находится по «x402», сразу понятно назначение, описательное использование как у x402-rs | Длинновато, нужен дисклеймер «not affiliated with x402 Foundation» |
+| `x402-agent-gateway` | Есть «x402» и «agent» | Звучит как общий прокси, не про расходы и учёт |
+| `spendgate` | Коротко и запоминается | Не ищется по x402, свободность не проверена |
+| `paywarden` | Запоминается | Смысл неочевиден, нет x402 |
+| `agentledger` | Подчёркивает ledger | Нет платёжного смысла, вероятно занято |
+
+**Рекомендация: `x402-spend-gateway`** для Go-репозитория, бинарь называется `spendgate`.
+- Модуль: `github.com/<user>/x402-spend-gateway`.
+- Description: «Buyer-side spend gateway for x402 agents: policies, mandates, double-entry ledger, onchain reconciliation (Polygon)».
+- Topics: `x402, polygon, agentic-payments, eip-3009, ledger, golang`.
+- Rust-репозиторий создаётся в R1 с именем в стиле x402-rs, например `x402-batch-settlement-rs` (crate `x402-scheme-batch-settlement-evm`).
+- Свободность имён на GitHub, crates.io и pkg.go.dev я не проверял. Перед созданием выполнить `gh search repos x402-spend-gateway` и `cargo search x402-batch`. Слов «Polygon» и «Coinbase» в имени нет.
+
+---
+
+## 7. Структура репозитория для И0
+
+Принцип: в И0 создаём только то, что работает. Остальные каталоги появляются вместе с кодом и тестом.
+```
+x402-spend-gateway/
+├── go.mod                    # module github.com/<user>/x402-spend-gateway; x402-foundation/x402/go/v2 (pinned)
+├── go.sum
+├── Makefile                  # up, down, test, lint
+├── docker-compose.yml        # postgres:17
+├── .env.example              # DATABASE_URL, AMOY_RPC=https://polygon-amoy-bor-rpc.publicnode.com,
+│                             # USDC_AMOY=0x41E94Eb019C0762f9Bfcf9Fb1E58725BfB0e7582,
+│                             # FACILITATOR_URL=https://x402-amoy.polygon.technology
+├── .golangci.yml
+├── .gitignore
+├── LICENSE                   # Apache-2.0
+├── README.md                 # одна фраза, статус итераций (только сделанное), дисклеймер
+├── CONTRIBUTING.md           # conventional commits, signed commits, AI disclosure, draft-first PR
+├── .github/workflows/go.yml  # lint + test
+├── cmd/gateway/main.go       # /healthz
+├── internal/config/          # env, per-network EIP-712 домен (Amoy "USDC"/"2", mainnet "USD Coin"/"2")
+└── docs/
+    ├── iterations.md         # раздел 5 + бюджет часов, отметки DoD
+    ├── threat-model.md       # заготовка, пополняется каждой итерацией
+    └── adr/
+        ├── 0001-build-on-official-x402-go-sdk.md
+        └── 0002-buyer-side-gateway-offchain-vs-onchain-enforcement.md
+```
+Позже: `internal/{gateway,policy,ledger,idempotency,signer,chain,finality}` в И2–И3 (`ledger` и `policy` планируются импортируемыми пакетами с godoc-примерами), `examples/{seller,agent}` и `test/e2e` в И1, `internal/{indexer,recon}` в И4, `cmd/mcp` в И5, `deploy/` в И7.
+
+Чек-лист И0:
+1. `git init -b main`, `git config commit.gpgsign true` с SSH-ключом.
+2. `go mod init`, `go get github.com/x402-foundation/x402/go/v2@<проверенная версия>`.
+3. Первый коммит `chore: bootstrap repository`.
+
+---
+
+## 8. Открытые вопросы и риски
+
+| Риск или вопрос | Влияние | Митигирование |
+|---|---|---|
+| Дедлайн paychannels 2027-01-05, Rust ещё изучается | Высокое | Заявка до 15 дек на Go-опыте, R1 параллельно, follow-up после. Rust-роль — бонус |
+| Есть ли открытая Go/Payments-вакансия Polygon | Высокое | Проверить в И0. Если её нет, держать фокус на ролях Payments у Polygon и похожих компаний |
+| Custodial off-chain gateway идёт против onchain-модели OMS | Среднее | ADR-0002/0004, позиционирование как слой учёта и сверки, session keys в стретче |
+| SDK выходит примерно раз в неделю, версии в источниках расходятся (2.13/2.28/2.33) | Среднее | Закрепить через `go list -m -versions`, обновляться осознанно |
+| Нестабильность Amoy (RPC, faucet, facilitator) | Среднее | CI на чистом anvil, Amoy только в nightly и демо |
+| Задеплоен ли `x402BatchSettlement` на Amoy | Среднее для R2 | `eth_getCode` в И0. Если нет, деплой через CREATE2 с проверкой адреса |
+| Ревью upstream-PR не зависит от нас, есть AI-политика фонда | Низкое | Draft-first, AI disclosure, в CV ссылка на PR, а не «смержено» |
+| Бюджет 15–20 ч/нед и праздники | Высокое | Итерации ×2, порог показа после И3+И5 |
+| Не проверено | — | Npm-имя Agent CLI, детали OMS (первоисточник), живы ли `upto`/`batch-settlement` у Polygon facilitator (сейчас `/supported` показывает только `exact`), POL faucet, EIP-3009 на mainnet USDC (выведено, не проверено), флаг anvil `--slots-in-an-epoch`, версии alloy 2.x и x402-rs |
+| aggkit PR из исходного плана | Низкое | Явно отложен. Если останется время, взять маленький good-first-issue после И3 |
+
+---
+
+## 9. Источники
+- x402 Foundation: https://github.com/x402-foundation/x402. Локальный клон `0e6e8c5`: `go/client_hooks.go`, `go/mechanisms/evm/exact/client/scheme.go:264`, `go/mechanisms/evm/utils.go:177,333`, `go/mechanisms/evm/default_assets.go:128`, `go/mechanisms/evm/batch-settlement/constants.go:14`, `go/mcp/`, `specs/x402-specification-v2.md`, `specs/schemes/batch-settlement/scheme_batch_settlement_evm.md`
+- https://github.com/coinbase/x402 (dev-fork)
+- https://pkg.go.dev/github.com/x402-foundation/x402/go/v2
+- https://github.com/x402-rs/x402-rs
+- Polygon x402: https://docs.polygon.technology/payment-services/agentic-payments/x402/intro , …/guides/how-it-works , …/guides/using-polygon-facilitator
+- Polygon Agent CLI: https://docs.polygon.technology/payment-services/agentic-payments/polygon-agent-cli
+- OMS: https://docs.polygon.technology/oms/overview , https://stablecoininsider.org/polygon-agent-spend-controls/ (вторичный источник)
+- Финальность: https://docs.polygon.technology/pos/concepts/finality/finality.md , https://docs.polygon.technology/pos/architecture/heimdall_v2/milestones , https://www.theblock.co/news/ecosystems/2025-09-10-polygon-hard-fork-address-finality-bug-transaction-delays-370249
+- USDC Amoy: https://developers.circle.com/stablecoins/migrate-from-mumbai-to-amoy-testnet , https://amoy.polygonscan.com/address/0x41e94eb019c0762f9bfcf9fb1e58725bfb0e7582 , https://faucet.circle.com
+- Коммерческий facilitator: https://www.coinbase.com/developer-platform/discover/launches/x402facilitator-polygon
+- Pay channels Polygon: https://polygon.technology/blog/polygon-11-million-agent-payments-per-second
+- Вакансия: https://ecosystemjobs.polygon.technology/companies/polygon-labs/jobs/49901866-senior-rust-engineer-agglayer
+- Стек: https://github.com/ethereum/go-ethereum/releases , https://github.com/modelcontextprotocol/go-sdk , https://github.com/jackc/pgx , https://github.com/sqlc-dev/sqlc , https://github.com/pressly/goose , https://github.com/testcontainers/testcontainers-go , https://github.com/open-telemetry/opentelemetry-go , https://github.com/grafana/k6 , https://github.com/foundry-rs/foundry , https://github.com/alloy-rs/alloy
+- Ledger и идемпотентность: https://docs.tigerbeetle.com , https://github.com/pgr0ss/pgledger , https://github.com/formancehq/ledger , https://brandur.org/idempotency-keys , https://stripe.com/blog/idempotency
+- Живые проверки RPC и `/supported` от 2026-12-08 (результаты в разделе 2)
+
+```
+REPO_NAME: x402-spend-gateway
+```
