@@ -7,6 +7,7 @@ down:
 build:
 	go build -o bin/spendgate ./cmd/gateway
 	go build -o bin/spendctl ./cmd/spendctl
+	go build -o bin/spendgate-mcp ./cmd/spendgate-mcp
 # The binary reads only the environment: load .env (if present) first.
 run:
 	set -a; if [ -f .env ]; then . ./.env; fi; set +a; go run ./cmd/gateway

@@ -376,6 +376,36 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
 - **Состав.** Инструменты `pay` (fetch через gateway), `get_budget`, `request_mandate` (одобрить не умеет), транспорт stdio. Версия go-sdk закреплена.
 - **DoD.** Тест через `InMemoryTransport`. Ручной прогон в Claude Code: агент упирается в лимит и запрашивает мандат.
 - **Риски.** Расползание объёма. Streamable HTTP переносим в стретч.
+- **Статус (2026-12-09).**
+  - [x] `cmd/spendgate-mcp`: stdio, `github.com/modelcontextprotocol/go-sdk` закреплён на v1.9.1. Это клиент agent API с одним ключом агента (`SPENDGATE_AGENT_KEY_FILE` с режимом 0600 или `SPENDGATE_AGENT_KEY`). Admin-ключа нет, логика денег вся в gateway. Код в `internal/mcpserver`.
+  - [x] Инструменты с типизированными схемами входа и выхода (лишние аргументы отвергаются).
+    - `pay` → `POST /v1/fetch`. Возвращает статус, выбранные заголовки, тело (только текст, обрезается) и платёж: сумму и состояние intent из нового `GET /v1/intents/{id}`. Ошибки — структурированный `error` с `isError`: `policy_denied` + `reason`, `approval_required` + `mandate_id` и указание ждать человека, `payment_pending` и т. д.
+    - `get_budget` → `GET /v1/budget`.
+    - `request_mandate` → новый `GET /v1/mandates/{id}`, только чтение и только свои мандаты. Одобрить, отклонить или создать мандат не умеет (решение раздела 2, дефект 9): мандат создаёт `pay` сверх порога, решает человек через admin API.
+    - В описаниях сказано, что тратятся деньги и что может понадобиться одобрение человека.
+  - [x] Идемпотентность `pay`. Без `idempotency_key` ключ выводится из запроса: `mcp-` + SHA-256 от метода, URL, заголовков и тела.
+    - Повтор того же вызова — replay, второго платежа нет (24 ч, TTL ключа).
+    - После одобрения тот же вызов завершает платёж.
+    - Цена решения: намеренная повторная покупка требует нового явного ключа. Описано в README и в описании инструмента.
+    - URL перед хешированием нормализуется (регистр хоста, порт по умолчанию, пустой `?`, фрагмент), и gateway получает тот же URL.
+    - Gateway хранит и неоплаченные ответы (бесплатная страница, 503 продавца): replay такого ответа говорит, что новый ключ запросит заново.
+    - `payment_sent` — `yes`/`no`/`maybe` по живому состоянию intent. Инструкции никогда не отправляют возможно оплаченный запрос на новый ключ: `intent_resolved` для settled — «уже оплачено, не платить снова», `internal_error` и ошибки с intent — «повторить с тем же ключом».
+  - [x] Контент продавца недоверенный: из всех строк результата удаляются управляющие символы (ANSI), Cf (bidi, zero-width) и tag-символы; `details` ограничены по числу и длине; описания и схема `body` запрещают следовать инструкциям из него.
+  - [x] Ключ API не попадает ни в результат, ни в ошибку инструмента:
+    - вычищается из всего вывода вместе со всем, что похоже на ключ gateway, даже если gateway или продавец его вернули;
+    - `pay` с ключом отвергается локально;
+    - тип `APIKey` печатается как `[redacted]`; ключ не формата агента (`sga_`, не тот файл) отвергается при старте, а сбой редактирования — ошибка инструмента, не пустой результат;
+    - редиректы gateway не выполняются;
+    - plain http разрешён только для loopback.
+  - [x] Тесты:
+    - через `mcp.NewInMemoryTransports` против `httptest`-gateway (`internal/mcpserver`), включая «ключ нигде не виден» и «ни один инструмент не одобряет мандат»;
+    - e2e `TestMCPPayThroughGateway` на настоящем gateway (Postgres, simulated chain, seller): оплата, повтор без платежа, `get_budget` от held к spent, `approval_required`, неудачная попытка самоодобрения, одобрение человеком, оплата;
+    - `TestGatewayAgentReadEndpoints`: чужой мандат или intent → 404, маршрутов решения у агента нет.
+  - [x] README «Use with Claude Code» (`claude mcp add`, `.mcp.json`), CHANGELOG, строки threat model.
+  - Ещё не сделано:
+    - ручной прогон в Claude Code (агент упирается в порог и ждёт мандат) и GIF;
+    - Streamable HTTP (стретч);
+    - ключ в файле читаем любым процессом того же пользователя, в том числе shell-инструментом агента. Защита — deny-правила, loopback-listener, лимиты политики и ротация ключа (остаточный риск в threat model).
 
 ### И4. Индексатор и сверка (21–31 янв)
 - **Цель.** Независимая проверка ledger по цепочке.
@@ -476,7 +506,7 @@ x402-spend-gateway/
         ├── 0001-build-on-official-x402-go-sdk.md
         └── 0002-buyer-side-gateway-offchain-vs-onchain-enforcement.md
 ```
-Позже: `internal/{gateway,policy,ledger,idempotency,signer,chain,finality}` в И2–И3 (`ledger` и `policy` планируются импортируемыми пакетами с godoc-примерами), `examples/{seller,agent}` и `test/e2e` в И1, `internal/{indexer,recon}` в И4, `cmd/mcp` в И5, `deploy/` в И7.
+Позже: `internal/{gateway,policy,ledger,idempotency,signer,chain,finality}` в И2–И3 (`ledger` и `policy` планируются импортируемыми пакетами с godoc-примерами), `examples/{seller,agent}` и `test/e2e` в И1, `internal/{indexer,recon}` в И4, `cmd/spendgate-mcp` + `internal/mcpserver` в И5, `deploy/` в И7.
 
 Чек-лист И0:
 1. `git init -b main`, `git config commit.gpgsign true` с SSH-ключом.

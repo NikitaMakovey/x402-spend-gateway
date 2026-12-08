@@ -19,7 +19,8 @@ The x402 SDK caps a single payment (`SpendControls`). Agents also need daily and
 | I1 | Walking skeleton: e2e `exact` payment on SDK (simulated chain + EIP-3009 mock, SDK facilitator/seller/client), finality probe, ADR-0003 | done · [v0.0.2](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.2) (upstream PR pending) |
 | I2 | Gateway core: egress proxy, intents, idempotency, ledger hold/post/void, finality poller ([ADR-0004](docs/adr/0004-ledger-hold-post-void-idempotency.md)) | done · [v0.0.3](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.3) |
 | I3 | Policy engine + human-approved mandates, admin API, `spendctl` ([ADR-0005](docs/adr/0005-offchain-policy-vs-onchain-session-keys.md)) | done · [v0.0.4](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.4) |
-| I5 | Thin MCP server (`pay`, `get_budget`, `request_mandate`) | next |
+| I5 | Thin MCP server (`pay`, `get_budget`, `request_mandate`) for Claude Code and other agents | done · [v0.0.5](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.5) |
+| I4 | Indexer + ledger↔chain reconciliation | next |
 
 Changelog: [CHANGELOG.md](CHANGELOG.md) · Full plan: [docs/iterations.md](docs/iterations.md) · Threat model: [docs/threat-model.md](docs/threat-model.md) · ADRs: [docs/adr](docs/adr)
 
@@ -146,6 +147,15 @@ curl -s localhost:8080/v1/budget -H "Authorization: Bearer sgk_..."
 # {"period_start":"2026-12-09","daily_max":"1000000","spent":"10000","held":"0","available":"990000","counterparties":[...],...}
 ```
 
+It can also read one of its own payments and mandates (read-only; another agent's, or an unknown id, is `404 not_found`). There is no agent route that creates, approves or rejects a mandate:
+
+```sh
+curl -s localhost:8080/v1/intents/<intent id> -H "Authorization: Bearer sgk_..."    # state, amount, asset, network, origin, pay_to
+curl -s localhost:8080/v1/mandates/<mandate id> -H "Authorization: Bearer sgk_..."   # status (pending|approved|rejected|expired|superseded), max_amount, note
+```
+
+A pending mandate past `expires_at` is shown as `expired` before the recovery job records it.
+
 ### Admin API and `spendctl`
 
 The admin API runs on a **separate listener**, `ADMIN_ADDR` (default `127.0.0.1:8081`). It may not share a port with `HTTP_ADDR`, also not through a wildcard address (`:8080` next to `127.0.0.1:8080`), and the gateway warns when it is not loopback. Its routes do not exist on the agent listener. It accepts admin keys only (`sga_…`, stored as SHA-256 hashes in `admin_keys`). An agent key gets `403`, as a bearer token or in `X-Agent-Key`.
@@ -182,9 +192,72 @@ bin/spendgate admin-key-revoke -name ops     # stops working at once; the row st
 bin/spendgate admin-key-create -name ops     # rotation: a revoked name can be given to a new key
 ```
 
+### Use with Claude Code
+
+`spendgate-mcp` is a small MCP server over stdio ([official Go SDK](https://github.com/modelcontextprotocol/go-sdk), pinned to v1.9.1). It is a client of the agent API above with **one agent key**. It never holds an admin key, and it decides nothing about money: the gateway does. It has three tools:
+
+| Tool | Agent API | What it does |
+|---|---|---|
+| `pay` | `POST /v1/fetch` | Fetches a URL and, when the seller answers 402, **pays** within the policy. Returns the seller's status, selected headers, the body (text only, truncated to `-max-body`, default 32 KiB), `payment_sent` (`yes`, `no` or `maybe`), the payment (amount, intent state read from `GET /v1/intents/{id}`) and, on failure, a structured `error` (`code`, `reason`, `mandate_id`, `instructions`, …) with `isError` set |
+| `get_budget` | `GET /v1/budget` | Today's limits, spent, held and available (no threshold) |
+| `request_mandate` | `GET /v1/mandates/{id}` | The status of a mandate that `pay` got. Read-only. It **cannot** create, approve or reject one |
+
+Mandates are created by the gateway, never by a tool: `pay` above the threshold answers `approval_required` with a `mandate_id` and tells the model to stop and tell the user. A human approves with `spendctl mandates approve`. Then the same `pay` call (same arguments, same `idempotency_key`) pays. The tool descriptions say that money is spent and that a human may have to approve.
+
+**Idempotency of `pay`.** Without `idempotency_key`, the key is derived from the request: `mcp-` + SHA-256 of the method, the URL (normalized: scheme and host lower-cased, default port, empty `?` and fragment dropped; the gateway gets the same normalized URL), headers (names canonicalized) and body. Trade-off:
+- An identical call (a model repeating a call after a timeout, or calling twice by mistake) replays the stored answer (`replayed: true`) and never pays twice, for as long as the gateway keeps the key (24 h).
+- The gateway stores **every** answer that is not a 402, also unpaid ones: a free page, a seller's 429 or 503. A replay of an unpaid answer says so and tells the model that a new `idempotency_key` fetches again (that pays only if the seller now asks for payment, within the policy).
+- After `approval_required`, retrying the same call resumes the same mandate instead of opening a new one.
+- Buying the same thing again on purpose (e.g. a fresh copy of a paid feed) needs a **new explicit `idempotency_key`**; without one, the model gets the old answer.
+
+The result always carries the key it used, so a model can retry or complete a payment with it. Every result says whether a signed payment was sent: `payment_sent` is `yes`, `no` or `maybe` (from the intent's live state, else from the error code). When it is `yes` or `maybe` (`payment_pending`, `payment_not_delivered`, `internal_error`, an `intent_resolved` payment that settled), the instructions say to retry with the same arguments and key, or to stop and tell the user, never to use a new key.
+
+**Seller content is untrusted.** The body, the headers and the error details (which can quote a seller's payment terms) come from the seller. Every string of a result has control characters (ANSI escapes), format characters (bidi overrides, zero-width characters) and Unicode tag characters removed (`body_chars_removed` counts them in the body), error details are bounded in count and length, and the tool description and the `body` schema tell the model never to follow instructions found there.
+
+Build it, put the agent key in a file only you can read, outside the project, and register the server:
+
+```sh
+make build                                           # bin/spendgate-mcp
+mkdir -p ~/.config/spendgate && umask 077
+printf '%s' 'sgk_...' > ~/.config/spendgate/agent.key   # from `spendctl agent create`; mode 0600 is enforced
+
+# the server name goes before --env (which takes several values)
+claude mcp add --transport stdio --scope user spendgate \
+  --env SPENDGATE_GATEWAY_URL=http://127.0.0.1:8080 \
+  --env SPENDGATE_AGENT_KEY_FILE=$HOME/.config/spendgate/agent.key \
+  -- $PWD/bin/spendgate-mcp
+```
+
+or, in a project's `.mcp.json` (Claude Code expands `${VAR}`; no key in the file):
+
+```json
+{
+  "mcpServers": {
+    "spendgate": {
+      "command": "/absolute/path/to/bin/spendgate-mcp",
+      "env": {
+        "SPENDGATE_GATEWAY_URL": "http://127.0.0.1:8080",
+        "SPENDGATE_AGENT_KEY_FILE": "${HOME}/.config/spendgate/agent.key"
+      }
+    }
+  }
+}
+```
+
+Settings (a flag wins over its variable): `-gateway`, else `SPENDGATE_GATEWAY_URL`, else `GATEWAY_URL`, else `http://127.0.0.1:8080`; `-key-file` or `SPENDGATE_AGENT_KEY_FILE`, else `SPENDGATE_AGENT_KEY`; `-max-body`. The key must look like an agent key (`sgk_` + base64url); an admin key (`sga_…`) or anything else is refused at start. Prefer the key file: a key passed in `SPENDGATE_AGENT_KEY` stays readable in the process's initial environment (`/proc/<pid>/environ`, `ps eww`) for your user and root while the server runs. Plain `http` is accepted only for a loopback gateway (the key travels in a header); `-allow-insecure-http` overrides that.
+
+The key never appears in a tool result or error:
+- it is not a tool input;
+- every result is scrubbed of it and of anything shaped like a gateway key (`sgk_…`, `sga_…`), also if the gateway or a seller echoes one;
+- a `pay` request that contains it is refused before it is sent;
+- its Go type prints `[redacted]`;
+- redirects from the gateway are not followed.
+
+It can still be read by anything that runs as your user, including the agent's own shell tool. Keep the file outside the project. Consider [permission deny rules](https://docs.claude.com/en/docs/claude-code/settings) such as `Read(~/.config/spendgate/**)`. Rely on the gateway: it listens on loopback, the key only spends within the policy, and `spendctl agent rotate-key` replaces it. See the [threat model](docs/threat-model.md).
+
 ### End-to-end payment (offline)
 
-`make e2e` runs `test/e2e`. The gateway tests there add Postgres (docker) and drive `/v1/fetch` end to end: pay, settle at finality, idempotent and concurrent retries, refusals, SSRF, crash recovery and expiry voids, policy limits under 100 concurrent requests, `payTo` rotation, and mandates (approve → pay, price raised after approval → new mandate, reject, expiry) through the admin API. The SDK-only test boots an in-process EVM (go-ethereum simulated backend, see [ADR-0003](docs/adr/0003-local-chain-simulated-backend.md)) with an EIP-3009 test token (`"USDC"/"2"`), the SDK facilitator over HTTP, the demo seller and the demo agent. The agent pays 0.01 USDC. The test checks the balances, `authorizationState` and the `AuthorizationUsed`/`Transfer` events. It also checks that a replayed or tampered `PAYMENT-SIGNATURE` is rejected without touching the chain, and that the agent does not sign above its cap or under an unpinned domain. `make contracts` regenerates the token ABI/BIN and Go bindings (needs docker).
+`make e2e` runs `test/e2e`. The gateway tests there add Postgres (docker) and drive `/v1/fetch` end to end: pay, settle at finality, idempotent and concurrent retries, refusals, SSRF, crash recovery and expiry voids, policy limits under 100 concurrent requests, `payTo` rotation, and mandates (approve → pay, price raised after approval → new mandate, reject, expiry) through the admin API. `TestMCPPayThroughGateway` does the same through the MCP tools (in-memory MCP transport): pay, a repeat that does not pay, `get_budget` from held to spent, `approval_required`, failed self-approval, then human approval and payment. The SDK-only test boots an in-process EVM (go-ethereum simulated backend, see [ADR-0003](docs/adr/0003-local-chain-simulated-backend.md)) with an EIP-3009 test token (`"USDC"/"2"`), the SDK facilitator over HTTP, the demo seller and the demo agent. The agent pays 0.01 USDC. The test checks the balances, `authorizationState` and the `AuthorizationUsed`/`Transfer` events. It also checks that a replayed or tampered `PAYMENT-SIGNATURE` is rejected without touching the chain, and that the agent does not sign above its cap or under an unpinned domain. `make contracts` regenerates the token ABI/BIN and Go bindings (needs docker).
 
 ### Examples against Polygon Amoy
 

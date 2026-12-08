@@ -5,6 +5,53 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [v0.0.5] - 2026-12-09 — I5: MCP server
+
+I5: thin MCP server over the agent API.
+
+### Added
+- `cmd/spendgate-mcp`: an MCP server over stdio on the official Go SDK `github.com/modelcontextprotocol/go-sdk` (a new direct dependency, pinned to v1.9.1; it brings `google/jsonschema-go`, `segmentio/encoding`, `yosida95/uritemplate`, `golang.org/x/oauth2` and, in `go.sum`, `golang-jwt/jwt/v5`). It is a client of the agent API with one agent key, from `-key-file`/`SPENDGATE_AGENT_KEY_FILE` (a regular file of mode 0600; preferred) or `SPENDGATE_AGENT_KEY`; the key must be shaped like an agent key (`sgk_` + base64url), so an admin key or the wrong file is refused at start. The gateway URL comes from `-gateway`, else `SPENDGATE_GATEWAY_URL`, else `GATEWAY_URL` (default `http://127.0.0.1:8080`). Plain http is accepted only for a loopback host unless `-allow-insecure-http`. Stdout carries the protocol only; logs go to stderr. `make build` builds `bin/spendgate-mcp`.
+- `internal/mcpserver`: three tools with typed input and output schemas (unknown arguments are refused).
+  - `pay` → `POST /v1/fetch`. Returns the status, selected response headers, the body (text only, credentials scrubbed, truncated on a UTF-8 boundary, default 32 KiB), `payment_sent` (`yes`, `no` or `maybe`) and the payment (`intent_id`, `state`, `amount`, `asset`, `network`, `origin`, `pay_to`, read live from `GET /v1/intents/{id}`).
+  - Errors are `isError` results that still carry the structured output: `error.code` (`policy_denied` with `reason`, `approval_required` with `mandate_id`, amount and `human_approval_required`, `payment_pending`, `mandate_rejected` with the note, …), `message`, `details` and `instructions` for the model (wait for a human, retry with the same arguments, do not work around the policy).
+  - `payment_sent` on an error comes from the intent's live state (else the state in the answer, else the code). Instructions never send a possibly paid request to a new key: `intent_resolved` depends on the state (settled: already paid, do not pay again; voided, failed, expired: nothing paid, a new key may retry; otherwise it may still settle), and `internal_error` or any error that names an intent says to retry with the same arguments and key.
+  - Without `idempotency_key`, `pay` derives one (`mcp-` + SHA-256 of method, normalized URL, canonicalized headers and body; the gateway gets the same normalized URL). An identical call replays instead of paying twice, and the same call completes a payment after approval. The gateway stores unpaid answers too (free content, seller errors); their replay says that a new key fetches again. A deliberate repeat purchase needs a new explicit key.
+  - Seller content is untrusted: every string of a result has C0/C1 control characters (except tab and newlines), Unicode format characters (bidi, zero-width) and tag characters removed before the key is scrubbed and the body is cut (`body_chars_removed`); error details are bounded (10 entries, 256-byte strings, depth 4); the descriptions and the `body` schema say never to follow instructions in seller content.
+  - A result that cannot be redacted becomes a tool error, never an empty result that reads as success.
+  - `get_budget` → `GET /v1/budget`.
+  - `request_mandate` → `GET /v1/mandates/{id}`: the status of a mandate the agent already has, with instructions per status. It cannot create, approve or reject a mandate, and its description says that mandates are created by `pay` and decided by a human.
+  - Tool descriptions, annotations and server instructions say that `pay` spends real money and that a human may have to approve.
+  - The API key is never part of a tool input, result or error:
+    - every result is scrubbed of it and of anything shaped like a gateway key, also when echoed by the gateway or a seller;
+    - a `pay` request containing it is refused locally;
+    - `mcpserver.APIKey` formats, logs and marshals as `[redacted]`;
+    - gateway redirects are not followed.
+- Agent API, read-only and scoped to the calling agent (another agent's id, an unknown id or a malformed one is `404 not_found`):
+  - `GET /v1/intents/{id}`: state, amount, network, asset, origin, `pay_to`, resource URL, budget day.
+  - `GET /v1/mandates/{id}`: status, `max_amount`, terms, the intent's state, the rejection note. It shows neither the operator nor the policy version. A pending mandate past `expires_at` is reported as `expired`.
+  - Still no agent route that creates or decides a mandate.
+- Tests:
+  - `internal/mcpserver`, over the SDK's in-memory transports against an `httptest` gateway:
+    - tools and schemas;
+    - paid result and derived-key idempotency;
+    - every structured error, with `payment_sent` and same-key instructions for `intent_resolved` (settled, cancelling, voided), `internal_error`, `payment_pending` and `payment_not_delivered`;
+    - replay of an unpaid answer;
+    - seller content cleaned (ANSI, bidi, zero-width, tag characters, a key split by a zero-width space) and details bounded;
+    - URL normalization of the derived key;
+    - redaction that fails closed;
+    - body handling;
+    - local refusals;
+    - the key in no result, even when echoed everywhere;
+    - no tool can approve (only `POST /v1/fetch` and read-only `GET`s ever reach the gateway);
+    - budget with null limits;
+    - mandate statuses;
+    - unreachable gateway and redirects;
+    - config and key-file validation (admin and malformed keys refused).
+  - `cmd/spendgate-mcp` `TestBuild`, `TestConfigGatewayURLPrecedence`.
+  - `test/e2e` `TestGatewayAgentReadEndpoints`.
+  - `test/e2e` `TestMCPPayThroughGateway`: real gateway, Postgres, simulated chain, SDK facilitator and seller. Pay via the tool, an identical repeat does not pay, `get_budget` goes from held to spent at finality, a pricier purchase gets `approval_required`, self-approval through `request_mandate` arguments or `pay` to the admin API fails, then a human approves and the same call pays. The key appears in no result.
+- Docs: README "Use with Claude Code" (`claude mcp add`, `.mcp.json`, the idempotency trade-off, `payment_sent`, untrusted seller content, key handling); threat model rows for a prompt-injected agent that tries to approve its own mandate or exfiltrate the key, for duplicate tool calls, and for cross-agent reads; И5 checklist in `docs/iterations.md`.
+
 ## [v0.0.4] - 2026-12-09 — I3: Policy engine and mandates
 
 I3: policy engine and human-approved mandates, the admin API and `spendctl`.
@@ -268,7 +315,8 @@ Code scope of I1 is complete. The upstream draft PR (onchain check of default-as
 ### Verified
 - `x402BatchSettlement` is deployed on Polygon Amoy at `0x4020074e9dF2ce1deE5A9C1b5c3f541D02a10003` (`eth_getCode` non-empty, 2026-12-08).
 
-[Unreleased]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.4...HEAD
+[Unreleased]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.5...HEAD
+[v0.0.5]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.4...v0.0.5
 [v0.0.4]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.3...v0.0.4
 [v0.0.3]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.2...v0.0.3
 [v0.0.2]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.1...v0.0.2

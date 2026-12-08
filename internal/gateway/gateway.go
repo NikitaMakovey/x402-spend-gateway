@@ -39,9 +39,12 @@
 // threshold) still allows it; changed requirements supersede the mandate and
 // return a new approval_required. A new Idempotency-Key is a new payment.
 //
-// GET /v1/budget is the agent's read-only view of its limits and usage. The
-// admin API is a separate handler on a separate listener; nothing here
-// accepts admin credentials, and the agent cannot change its own policy.
+// GET /v1/budget is the agent's read-only view of its limits and usage;
+// GET /v1/intents/{id} and GET /v1/mandates/{id} show one of its own payments
+// or mandates (another agent's answer 404, like a missing one). There is no
+// agent route that creates, approves or rejects a mandate. The admin API is a
+// separate handler on a separate listener; nothing here accepts admin
+// credentials, and the agent cannot change its own policy.
 package gateway
 
 import (
@@ -185,13 +188,16 @@ func New(cfg Config) (*Server, error) {
 	return &Server{cfg: cfg}, nil
 }
 
-// Handler returns the agent API: GET /healthz, POST /v1/fetch and
-// GET /v1/budget.
+// Handler returns the agent API: GET /healthz, POST /v1/fetch, and the
+// read-only GET /v1/budget, GET /v1/intents/{id} and GET /v1/mandates/{id}
+// (the calling agent's own only).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", Healthz)
 	mux.Handle("POST /v1/fetch", s.authenticate(http.HandlerFunc(s.fetch)))
 	mux.Handle("GET /v1/budget", s.authenticate(http.HandlerFunc(s.budget)))
+	mux.Handle("GET /v1/intents/{id}", s.authenticate(http.HandlerFunc(s.getIntent)))
+	mux.Handle("GET /v1/mandates/{id}", s.authenticate(http.HandlerFunc(s.getMandate)))
 	return mux
 }
 
