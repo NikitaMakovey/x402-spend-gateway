@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,6 +89,7 @@ func newFixture(t *testing.T) *fixture {
 		pool: pool, key: key, keyHex: keyHex, agent: agent, allow: allow, token: token, payTo: pgtest.RandomAddress(),
 		svc: &signer.Service{DB: pool, Keys: signer.NewKeyring(key), Allowlist: allow},
 	}
+	pgtest.PutPolicy(t, pool, agent.ID, pgtest.OpenRules("https://seller.example", f.payTo))
 	f.reserve = func(t *testing.T, timeout int) payments.Reservation {
 		t.Helper()
 		choice, err := requirements.Policy{Allowlist: allow}.Check(types.PaymentRequirements{
@@ -100,8 +102,8 @@ func newFixture(t *testing.T) *fixture {
 		var res payments.Reservation
 		if err := pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
 			res, err = payments.Reserve(t.Context(), tx, payments.ReserveRequest{
-				AgentID: agent.ID, Wallet: key.Address(), ResourceURL: "https://seller.example/paid",
-				Origin: "https://seller.example", Choice: choice, Now: time.Now(),
+				AgentID: agent.ID, Wallet: key.Address(), URL: &url.URL{Scheme: "https", Host: "seller.example", Path: "/paid"},
+				Resource: &types.ResourceInfo{URL: "https://seller.example/paid"}, Choices: []requirements.Choice{choice}, Now: time.Now(),
 			})
 			return err
 		}); err != nil {

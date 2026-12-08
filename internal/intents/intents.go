@@ -70,6 +70,10 @@ type Intent struct {
 	State         State
 	TxHash        *common.Hash
 	FailureReason string
+	// PeriodStart is the UTC day whose budget the intent is charged to and
+	// PolicyVersion the policy that authorized it (nil before I3).
+	PeriodStart   *time.Time
+	PolicyVersion *int
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
 }
@@ -84,6 +88,10 @@ type New struct {
 	Asset       common.Address
 	PayTo       common.Address
 	Amount      *big.Int
+	// PeriodStart (a UTC date) and PolicyVersion are set together, or not at
+	// all (agents without a policy, in tests of the lower layers).
+	PeriodStart   *time.Time
+	PolicyVersion int
 }
 
 // Create inserts an intent in state created.
@@ -91,11 +99,17 @@ func Create(ctx context.Context, q store.DBTX, n New) (Intent, error) {
 	if n.Amount == nil || n.Amount.Sign() <= 0 {
 		return Intent{}, errors.New("intents: amount must be positive")
 	}
+	var version *int
+	if n.PeriodStart != nil {
+		version = &n.PolicyVersion
+	}
 	return scanIntent(q.QueryRow(ctx, `
-		INSERT INTO payment_intents (agent_id, resource_url, origin, scheme, network, asset, pay_to, amount)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO payment_intents (agent_id, resource_url, origin, scheme, network, asset, pay_to, amount,
+		                             period_start, policy_version)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING `+intentColumns,
 		n.AgentID, n.ResourceURL, n.Origin, n.Scheme, n.Network, n.Asset.Bytes(), n.PayTo.Bytes(), store.Numeric(n.Amount),
+		dateArg(n.PeriodStart), version,
 	))
 }
 
@@ -115,6 +129,8 @@ type TransitionOption func(*transitionOpts)
 type transitionOpts struct {
 	txHash        *common.Hash
 	failureReason *string
+	periodStart   *time.Time
+	policyVersion *int
 }
 
 // WithTxHash records the settlement transaction hash. It can be set once.
@@ -125,6 +141,23 @@ func WithTxHash(h common.Hash) TransitionOption {
 // WithFailureReason records why the intent failed, expired or was voided.
 func WithFailureReason(reason string) TransitionOption {
 	return func(o *transitionOpts) { o.failureReason = &reason }
+}
+
+// WithBudget sets the budget period (a UTC date) and the policy version, when
+// an intent that waited for approval is authorized. The database allows it
+// only while the intent is created or approval_required.
+func WithBudget(periodStart time.Time, policyVersion int) TransitionOption {
+	return func(o *transitionOpts) { o.periodStart, o.policyVersion = &periodStart, &policyVersion }
+}
+
+// dateArg passes a UTC date to a date column (pgx would otherwise convert a
+// time.Time through the session time zone).
+func dateArg(t *time.Time) *string {
+	if t == nil {
+		return nil
+	}
+	s := t.UTC().Format(time.DateOnly)
+	return &s
 }
 
 // Transition moves the intent from -> to if, and only if, it is currently in
@@ -146,9 +179,11 @@ func Transition(ctx context.Context, q store.DBTX, id uuid.UUID, from, to State,
 		UPDATE payment_intents
 		SET state = $3,
 		    tx_hash = COALESCE($4, tx_hash),
-		    failure_reason = COALESCE($5, failure_reason)
+		    failure_reason = COALESCE($5, failure_reason),
+		    period_start = COALESCE($6::date, period_start),
+		    policy_version = COALESCE($7, policy_version)
 		WHERE id = $1 AND state = $2`,
-		id, from, to, txHash, o.failureReason,
+		id, from, to, txHash, o.failureReason, dateArg(o.periodStart), o.policyVersion,
 	)
 	if err != nil {
 		return fmt.Errorf("intents: transition %s -> %s: %w", from, to, err)
@@ -168,7 +203,8 @@ func Transition(ctx context.Context, q store.DBTX, id uuid.UUID, from, to State,
 }
 
 const intentColumns = `id, agent_id, resource_url, origin, scheme, network, asset, pay_to, amount,
-	state, tx_hash, coalesce(failure_reason, ''), created_at, updated_at`
+	state, tx_hash, coalesce(failure_reason, ''), to_char(period_start, 'YYYY-MM-DD'), policy_version,
+	created_at, updated_at`
 
 func scanIntent(row pgx.Row) (Intent, error) {
 	var (
@@ -176,9 +212,11 @@ func scanIntent(row pgx.Row) (Intent, error) {
 		asset, payTo []byte
 		amount       pgtype.Numeric
 		txHash       []byte
+		period       *string
 	)
 	err := row.Scan(&in.ID, &in.AgentID, &in.ResourceURL, &in.Origin, &in.Scheme, &in.Network,
-		&asset, &payTo, &amount, &in.State, &txHash, &in.FailureReason, &in.CreatedAt, &in.UpdatedAt)
+		&asset, &payTo, &amount, &in.State, &txHash, &in.FailureReason, &period, &in.PolicyVersion,
+		&in.CreatedAt, &in.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Intent{}, ErrNotFound
 	}
@@ -187,6 +225,13 @@ func scanIntent(row pgx.Row) (Intent, error) {
 	}
 	if in.Amount, err = store.BigInt(amount); err != nil {
 		return Intent{}, err
+	}
+	if period != nil {
+		d, err := time.Parse(time.DateOnly, *period)
+		if err != nil {
+			return Intent{}, fmt.Errorf("intents: period_start %q: %w", *period, err)
+		}
+		in.PeriodStart = &d
 	}
 	in.Asset = common.BytesToAddress(asset)
 	in.PayTo = common.BytesToAddress(payTo)

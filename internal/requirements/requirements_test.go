@@ -1,11 +1,11 @@
 package requirements
 
 import (
-	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/x402-foundation/x402/go/v2/types"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/config"
@@ -105,7 +105,9 @@ func TestMaxTimeoutConfigurable(t *testing.T) {
 	}
 }
 
-func TestSelect(t *testing.T) {
+// Acceptable keeps every acceptable requirement in the seller's order (the
+// spend policy picks among them) and explains each refusal by its index.
+func TestAcceptable(t *testing.T) {
 	p := Policy{Allowlist: config.DefaultAssets}
 	bad := valid(t)
 	bad.Extra = map[string]any{"name": "USD Coin", "version": "2"}
@@ -113,23 +115,24 @@ func TestSelect(t *testing.T) {
 	permit2.Extra = map[string]any{"name": "USDC", "version": "2", "assetTransferMethod": "permit2"}
 	good := valid(t)
 	good.Amount = "20000"
+	other := valid(t)
+	other.PayTo = "0x00000000000000000000000000000000000000b2"
 
-	c, rejected, err := p.Select([]types.PaymentRequirements{bad, permit2, good, valid(t)})
-	if err != nil {
-		t.Fatal(err)
+	choices, rejected := p.Acceptable([]types.PaymentRequirements{bad, good, permit2, other})
+	if len(choices) != 2 || choices[0].Amount.String() != "20000" ||
+		choices[1].PayTo != common.HexToAddress(other.PayTo) || choices[1].Requirement.PayTo != other.PayTo {
+		t.Fatalf("choices = %+v", choices)
 	}
-	if c.Amount.String() != "20000" {
-		t.Fatalf("selected %s, want the first acceptable (20000)", c.Amount)
-	}
-	if len(rejected) != 2 || rejected[0].Index != 0 || rejected[1].Index != 1 {
+	if len(rejected) != 2 || rejected[0].Index != 0 || rejected[1].Index != 2 ||
+		rejected[0].Reason == "" || rejected[1].Reason == "" {
 		t.Fatalf("rejected = %+v", rejected)
 	}
 
-	_, rejected, err = p.Select([]types.PaymentRequirements{bad, permit2})
-	if !errors.Is(err, ErrNoAcceptable) || len(rejected) != 2 {
-		t.Fatalf("err = %v, rejected = %+v", err, rejected)
+	choices, rejected = p.Acceptable([]types.PaymentRequirements{bad, permit2})
+	if len(choices) != 0 || len(rejected) != 2 {
+		t.Fatalf("none acceptable: choices %+v, rejected %+v", choices, rejected)
 	}
-	if _, _, err := p.Select(nil); !errors.Is(err, ErrNoAcceptable) {
-		t.Fatalf("empty accepts: err = %v", err)
+	if choices, rejected := p.Acceptable(nil); len(choices) != 0 || len(rejected) != 0 {
+		t.Fatalf("empty accepts: %+v %+v", choices, rejected)
 	}
 }

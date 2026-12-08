@@ -5,11 +5,16 @@
 // it through the egress guard and, when the seller answers 402, pays with its
 // own x402 `exact` client:
 //
-//  1. parse PAYMENT-REQUIRED (x402 v2) and pick the first requirement the
-//     policy accepts (internal/requirements);
-//  2. in one database transaction: intent (authorized), ledger hold, EIP-3009
-//     nonce and window generated here, and the idempotency recovery point
-//     (internal/payments, I3);
+//  1. parse PAYMENT-REQUIRED (x402 v2) and keep the requirements the gateway
+//     can pay (internal/requirements);
+//  2. in one database transaction: lock the agent row (against a concurrent
+//     policy put), the agent's budget and counterparty rows, read and
+//     evaluate the agent's spend policy (internal/policy), then either
+//     deny (403 policy_denied, nothing written), ask for a human mandate
+//     (intent approval_required, 409 approval_required, nothing held or
+//     signed), or create the intent (authorized), the ledger hold, the
+//     EIP-3009 nonce and window generated here, and the idempotency recovery
+//     point (internal/payments, I2, I3);
 //  3. signer.SignIntent(intent): typed data from the database and the pinned
 //     domain only (I10);
 //  4. retry the request with PAYMENT-SIGNATURE, then mark the intent submitted
@@ -24,8 +29,19 @@
 // API was chosen over CONNECT: with CONNECT the gateway would see only TLS
 // bytes and could neither read the 402 nor attach the payment.
 //
-// The admin API (I3) is a separate handler on a separate listener; nothing
-// here accepts admin credentials.
+// Mandates: a payment above the policy's mandate threshold is answered with
+// 409 approval_required {mandate_id}. The response is not stored: the
+// Idempotency-Key keeps the waiting intent as its recovery point, and the
+// agent retries with the same key once an operator approved the mandate
+// (internal/admin). The retry fetches the seller's requirements again, and
+// pays only if their hash equals the approved one, the amount is within
+// max_amount, the mandate has not expired and the policy (except the
+// threshold) still allows it; changed requirements supersede the mandate and
+// return a new approval_required. A new Idempotency-Key is a new payment.
+//
+// GET /v1/budget is the agent's read-only view of its limits and usage. The
+// admin API is a separate handler on a separate listener; nothing here
+// accepts admin credentials, and the agent cannot change its own policy.
 package gateway
 
 import (
@@ -49,11 +65,13 @@ import (
 	"github.com/x402-foundation/x402/go/v2/types"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/agents"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/budgets"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/egress"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/finality"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/idempotency"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/intents"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/mandates"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/payments"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/requirements"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/signer"
@@ -97,8 +115,15 @@ const (
 	CodeIntentResolved       = "intent_resolved"
 	CodePaymentNotDelivered  = "payment_not_delivered"
 	CodePaymentPending       = "payment_pending"
+	CodePolicyDenied         = "policy_denied"
+	CodeApprovalRequired     = "approval_required"
+	CodeMandateRejected      = "mandate_rejected"
+	CodeMandateExpired       = "mandate_expired"
 	CodeInternal             = "internal_error"
 )
+
+// HeaderMandateID carries the mandate of an approval_required answer.
+const HeaderMandateID = "Spendgate-Mandate-Id"
 
 // Hooks inject faults in tests. A hook that returns an error stops the
 // request at that point as if the process had crashed: the handler answers
@@ -118,8 +143,12 @@ type Config struct {
 	Policy      requirements.Policy
 	Signer      *signer.Service
 	Idempotency *idempotency.Store
-	// Now is the clock for validity windows; nil means time.Now.
-	Now             func() time.Time
+	// Now is the clock for validity windows, budget periods and mandate
+	// expiry; nil means time.Now.
+	Now func() time.Time
+	// MandateTTL is the lifetime of a new mandate; zero means
+	// mandates.DefaultTTL.
+	MandateTTL      time.Duration
 	Log             *slog.Logger
 	MaxRequestBytes int64
 	TestHooks       Hooks
@@ -156,12 +185,33 @@ func New(cfg Config) (*Server, error) {
 	return &Server{cfg: cfg}, nil
 }
 
-// Handler returns the agent API: GET /healthz and POST /v1/fetch.
+// Handler returns the agent API: GET /healthz, POST /v1/fetch and
+// GET /v1/budget.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", Healthz)
 	mux.Handle("POST /v1/fetch", s.authenticate(http.HandlerFunc(s.fetch)))
+	mux.Handle("GET /v1/budget", s.authenticate(http.HandlerFunc(s.budget)))
 	return mux
+}
+
+// budget answers the agent's own limits and usage for today (UTC). Read-only.
+// The mandate threshold is left out: an agent that knows it could split a
+// purchase into payments just below it, so no human ever sees them.
+func (s *Server) budget(w http.ResponseWriter, r *http.Request) {
+	agent, _ := r.Context().Value(agentKey{}).(agents.Agent)
+	sum, err := budgets.Summarize(r.Context(), s.cfg.DB, agent.ID, s.cfg.Now())
+	if err != nil {
+		s.cfg.Log.Error("budget", "agent", agent.ID, "err", err)
+		writeResponse(w, errorResponse(http.StatusInternalServerError, CodeInternal, "internal error", nil), false)
+		return
+	}
+	sum.MandateThreshold = nil
+	raw, _ := json.Marshal(sum)
+	h := http.Header{}
+	h.Set("Content-Type", "application/json")
+	h.Set("Cache-Control", "no-store")
+	writeResponse(w, idempotency.Response{Status: http.StatusOK, Header: h, Body: raw}, false)
 }
 
 // Healthz answers {"status":"ok"}.
@@ -290,9 +340,10 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request) {
 	writeResponse(w, resp, false)
 }
 
-// apiKeyPattern matches an agent API key (agents.APIKeyPrefix and 43
-// base64url characters), or a long enough prefix of one.
-var apiKeyPattern = regexp.MustCompile(`sgk_[A-Za-z0-9_-]{16,}`)
+// apiKeyPattern matches an agent API key (agents.APIKeyPrefix) or an admin
+// key ("sga_"), each followed by 43 base64url characters, or a long enough
+// prefix of one.
+var apiKeyPattern = regexp.MustCompile(`sg[ka]_[A-Za-z0-9_-]{16,}`)
 
 // containsCredential reports whether the outbound request would carry the
 // caller's own API key, or anything shaped like a gateway API key, to the
@@ -382,13 +433,19 @@ func (x *exchange) firstAttempt() idempotency.Response {
 		return x.complete(passthrough(out, uuid.Nil))
 	}
 
+	return x.payFor(out, uuid.Nil)
+}
+
+// payFor handles the seller's 402: it reserves (or asks for approval) and
+// pays. resume is the approval_required intent being retried, or uuid.Nil.
+func (x *exchange) payFor(out *egress.Response, resume uuid.UUID) idempotency.Response {
 	pr, err := parsePaymentRequired(out.Header.Get(HeaderPaymentRequired))
 	if err != nil {
 		return x.release(errorResponse(http.StatusBadGateway, CodeInvalidPaymentReq,
 			"seller answered 402 without a valid x402 v2 PAYMENT-REQUIRED header: "+err.Error(), nil))
 	}
-	choice, rejected, err := x.s.cfg.Policy.Select(pr.Accepts)
-	if err != nil {
+	choices, rejected := x.s.cfg.Policy.Acceptable(pr.Accepts)
+	if len(choices) == 0 {
 		return x.release(errorResponse(http.StatusForbidden, CodePaymentRefused,
 			"no payment requirement is acceptable", map[string]any{"rejected": rejected}))
 	}
@@ -398,36 +455,63 @@ func (x *exchange) firstAttempt() idempotency.Response {
 	}
 
 	u, _ := x.s.cfg.Egress.CheckURL(x.req.URL) // validated before
-	var intentID uuid.UUID
+	var res payments.Reservation
 	err = store.InTx(x.ctx, x.s.cfg.DB, func(tx pgx.Tx) error {
-		res, err := payments.Reserve(x.ctx, tx, payments.ReserveRequest{
+		var err error
+		res, err = payments.Reserve(x.ctx, tx, payments.ReserveRequest{
 			AgentID:     x.agent.ID,
 			Wallet:      x.agent.Wallet,
-			ResourceURL: x.req.URL,
-			Origin:      payments.Origin(u),
-			Choice:      choice,
+			URL:         u,
+			Choices:     choices,
 			Resource:    pr.Resource,
 			Extensions:  pr.Extensions,
 			Now:         x.s.cfg.Now(),
+			MandateTTL:  x.s.cfg.MandateTTL,
+			Resume:      resume,
+			Method:      x.req.Method,
+			RequestHash: x.req.hash(),
+			Body:        x.req.Body,
 		})
 		if err != nil {
 			return err
 		}
-		intentID = res.Intent.ID
-		return x.lock.SetIntent(x.ctx, tx, intentID)
+		if res.Intent.ID != x.lock.IntentID {
+			return x.lock.SetIntent(x.ctx, tx, res.Intent.ID)
+		}
+		return nil
 	})
+	var denied *payments.DeniedError
 	switch {
+	case errors.As(err, &denied):
+		// Nothing was written; the key is released so the agent may retry
+		// once the budget or the policy allows it.
+		x.s.cfg.Log.Info("payment denied by policy", "agent", x.agent.ID, "reason", denied.Reason)
+		return x.release(errorResponse(http.StatusForbidden, CodePolicyDenied, denied.Detail,
+			map[string]any{"reason": denied.Reason}))
 	case errors.Is(err, ledger.ErrInsufficientFunds):
 		return x.release(errorResponse(http.StatusForbidden, CodeInsufficientFunds,
-			"the wallet's available balance does not cover "+choice.Amount.String(), nil))
+			"the wallet's available balance does not cover the payment", nil))
 	case errors.Is(err, idempotency.ErrLockLost):
 		return errorResponse(http.StatusConflict, CodeInProgress, "the Idempotency-Key was taken over by a retry", nil)
 	case err != nil:
 		x.s.cfg.Log.Error("reserve", "agent", x.agent.ID, "err", err)
 		return x.release(errorResponse(http.StatusInternalServerError, CodeInternal, "internal error", nil))
 	}
-	x.s.cfg.Log.Info("payment reserved", "agent", x.agent.ID, "intent", intentID,
-		"amount", choice.Amount, "network", choice.Requirement.Network, "pay_to", choice.PayTo)
+
+	switch res.Outcome {
+	case payments.OutcomeApprovalRequired:
+		x.s.cfg.Log.Info("payment needs approval", "agent", x.agent.ID, "intent", res.Intent.ID,
+			"mandate", res.Mandate.ID, "amount", res.Intent.Amount)
+		// Not stored: the retry with the same key re-checks the mandate.
+		return x.release(approvalRequired(res))
+	case payments.OutcomeMandateRejected:
+		return x.complete(mandateRejected(*res.Mandate))
+	case payments.OutcomeMandateExpired:
+		return x.complete(mandateExpired(*res.Mandate))
+	}
+	intentID := res.Intent.ID
+	x.s.cfg.Log.Info("payment reserved", "agent", x.agent.ID, "intent", intentID, "policy_version", res.PolicyVersion,
+		"amount", res.Choice.Amount, "network", res.Choice.Requirement.Network, "pay_to", res.Choice.PayTo)
 	if h := x.s.cfg.TestHooks.AfterReserve; h != nil {
 		if err := h(x.ctx, intentID); err != nil {
 			return crashed(err)
@@ -444,7 +528,21 @@ func (x *exchange) resume() idempotency.Response {
 		x.s.cfg.Log.Error("resume", "intent", id, "err", err)
 		return x.release(errorResponse(http.StatusInternalServerError, CodeInternal, "internal error", nil))
 	}
-	if in.State != intents.StateAuthorized && in.State != intents.StateSubmitted {
+	switch in.State {
+	case intents.StateApprovalRequired:
+		return x.resumeApproval(id)
+	case intents.StateFailed, intents.StateExpired:
+		if m, err := mandates.ForIntent(x.ctx, x.s.cfg.DB, id); err == nil {
+			switch m.Status {
+			case mandates.StatusRejected:
+				return x.complete(mandateRejected(m))
+			case mandates.StatusExpired:
+				return x.complete(mandateExpired(m))
+			}
+		}
+		return x.complete(resolved(in))
+	case intents.StateAuthorized, intents.StateSubmitted:
+	default:
 		return x.complete(resolved(in))
 	}
 	auth, err := intents.GetAuthorization(x.ctx, x.s.cfg.DB, id)
@@ -467,6 +565,23 @@ func (x *exchange) resume() idempotency.Response {
 	}
 	x.s.cfg.Log.Info("resuming intent", "agent", x.agent.ID, "intent", id, "state", in.State)
 	return x.pay(id)
+}
+
+// resumeApproval retries a payment that waited for a mandate: the seller's
+// current requirements are fetched and normalized again, and Reserve uses the
+// mandate only if they still hash to what was approved.
+func (x *exchange) resumeApproval(id uuid.UUID) idempotency.Response {
+	out, err := x.send("")
+	if err != nil {
+		return x.release(x.upstreamError(err))
+	}
+	if out.Status != http.StatusPaymentRequired {
+		// The seller no longer asks for payment: nothing to approve. The
+		// waiting intent expires with its mandate.
+		return x.complete(passthrough(out, uuid.Nil))
+	}
+	x.s.cfg.Log.Info("retrying payment that needed approval", "agent", x.agent.ID, "intent", id)
+	return x.payFor(out, id)
 }
 
 // pay signs (or re-reads the signature of) the intent, sends the paid request
@@ -662,6 +777,44 @@ func resolved(in intents.Intent) idempotency.Response {
 	extra["state"] = in.State
 	return errorResponse(http.StatusConflict, CodeIntentResolved,
 		"the payment for this Idempotency-Key is already "+string(in.State), extra)
+}
+
+func approvalRequired(res payments.Reservation) idempotency.Response {
+	m := res.Mandate
+	extra := intentHeader(res.Intent.ID)
+	extra["mandate_id"] = m.ID.String()
+	extra["mandate_status"] = m.Status
+	extra["expires_at"] = m.ExpiresAt.UTC().Format(time.RFC3339)
+	extra["amount"] = res.Intent.Amount.String()
+	extra["origin"] = m.Origin
+	extra["pay_to"] = strings.ToLower(m.PayTo.Hex())
+	msg := "the payment is above the mandate threshold; an operator must approve mandate " + m.ID.String() +
+		", then retry with the same Idempotency-Key"
+	if res.Superseded != nil {
+		extra["superseded_mandate_id"] = res.Superseded.ID.String()
+		msg = "the seller's requirements changed since mandate " + res.Superseded.ID.String() +
+			" was requested; a new mandate " + m.ID.String() + " must be approved, then retry with the same Idempotency-Key"
+	}
+	r := errorResponse(http.StatusConflict, CodeApprovalRequired, msg, extra)
+	r.Header.Set(HeaderMandateID, m.ID.String())
+	return r
+}
+
+func mandateRejected(m mandates.Mandate) idempotency.Response {
+	extra := intentHeader(m.IntentID)
+	extra["mandate_id"] = m.ID.String()
+	if m.DecisionNote != "" {
+		extra["note"] = m.DecisionNote
+	}
+	return errorResponse(http.StatusForbidden, CodeMandateRejected, "an operator rejected the mandate for this payment", extra)
+}
+
+func mandateExpired(m mandates.Mandate) idempotency.Response {
+	extra := intentHeader(m.IntentID)
+	extra["mandate_id"] = m.ID.String()
+	extra["expires_at"] = m.ExpiresAt.UTC().Format(time.RFC3339)
+	return errorResponse(http.StatusGone, CodeMandateExpired,
+		"the mandate for this payment expired; use a new Idempotency-Key to request a new approval", extra)
 }
 
 func intentHeader(id uuid.UUID) map[string]any {

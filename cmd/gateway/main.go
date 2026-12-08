@@ -1,9 +1,16 @@
 // Command gateway runs the x402 spend gateway (spendgate).
 //
-//	spendgate [serve] [-migrate]   agent API, finality poller, recovery job
-//	spendgate migrate              apply the database migrations and exit
-//	spendgate agent-create -name N register an agent paying from the signer wallet; prints its API key once
-//	spendgate fund -amount A -ref R record a deposit into the signer wallet in the ledger
+//	spendgate [serve] [-migrate]       agent API, admin API, finality poller, recovery job
+//	spendgate migrate                  apply the database migrations and exit
+//	spendgate admin-key-create -name N create an admin API key; prints it once
+//	spendgate admin-key-list           list admin keys (names, ids, created, revoked)
+//	spendgate admin-key-revoke -name N revoke the unrevoked admin key named N
+//	spendgate budgets-reconcile        compare the budget projection with the ledger; exit 1 on drift
+//	spendgate agent-create -name N     register an agent paying from the signer wallet; prints its API key once
+//	spendgate fund -amount A -ref R    record a deposit into the signer wallet in the ledger
+//
+// The agent API (HTTP_ADDR) and the admin API (ADMIN_ADDR, used by
+// cmd/spendctl) are separate listeners.
 //
 // Configuration comes from the environment (see .env.example and
 // internal/config).
@@ -29,11 +36,14 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/x402-foundation/x402/go/v2/mechanisms/evm"
 
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/admin"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/agents"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/budgets"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/config"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/egress"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/finality"
@@ -86,6 +96,27 @@ func run(args []string, stdout io.Writer, log *slog.Logger) error {
 		}
 		log.Info("migrations applied")
 		return nil
+	case "admin-key-create":
+		fs := flag.NewFlagSet("admin-key-create", flag.ContinueOnError)
+		name := fs.String("name", "", "operator name, recorded as decided_by / created_by")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		return adminKeyCreate(ctx, cfg, *name, stdout)
+	case "admin-key-list":
+		return withDB(ctx, cfg, func(pool *pgxpool.Pool) error { return adminKeyList(ctx, pool, stdout) })
+	case "admin-key-revoke":
+		fs := flag.NewFlagSet("admin-key-revoke", flag.ContinueOnError)
+		name := fs.String("name", "", "name of the admin key to revoke")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if *name == "" {
+			return errors.New("admin-key-revoke: -name is required")
+		}
+		return withDB(ctx, cfg, func(pool *pgxpool.Pool) error { return adminKeyRevoke(ctx, pool, *name, stdout, log) })
+	case "budgets-reconcile":
+		return withDB(ctx, cfg, func(pool *pgxpool.Pool) error { return budgetsReconcile(ctx, pool, stdout) })
 	case "agent-create":
 		fs := flag.NewFlagSet("agent-create", flag.ContinueOnError)
 		name := fs.String("name", "", "agent name")
@@ -102,7 +133,8 @@ func run(args []string, stdout io.Writer, log *slog.Logger) error {
 		}
 		return fund(ctx, cfg, *amount, *ref, log)
 	default:
-		return fmt.Errorf("unknown command %q (serve, migrate, agent-create, fund)", cmd)
+		return fmt.Errorf("unknown command %q (serve, migrate, admin-key-create, admin-key-list, admin-key-revoke, "+
+			"budgets-reconcile, agent-create, fund)", cmd)
 	}
 }
 
@@ -149,8 +181,13 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		Policy:      requirements.Policy{Allowlist: allow, MaxTimeout: cfg.MaxTimeout},
 		Signer:      signers,
 		Idempotency: idem,
+		MandateTTL:  cfg.MandateTTL,
 		Log:         log,
 	})
+	if err != nil {
+		return err
+	}
+	adm, err := admin.New(admin.Config{DB: pool, Log: log, DefaultWallet: key.Address(), CanSign: signers.Has})
 	if err != nil {
 		return err
 	}
@@ -165,33 +202,121 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	go func() { _ = poller.Run(ctx) }()
 	go func() { _ = rec.Run(ctx) }()
 
-	// The agent API: plain HTTP, on loopback unless HTTP_ADDR says otherwise
-	// (terminate TLS in front of it). The admin API (I3) gets its own
-	// http.Server on a separate address, so agent keys can never reach it.
-	srv := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           gw.Handler(),
+	// Two listeners: the agent API and the admin API never share a port, so
+	// an agent key cannot even reach an admin route (I9). Both are plain HTTP
+	// on loopback by default; terminate TLS in front to expose them.
+	servers := []*http.Server{newServer(cfg.HTTPAddr, gw.Handler()), newServer(cfg.AdminAddr, adm.Handler())}
+	errc := make(chan error, len(servers))
+	for _, srv := range servers {
+		go func() { errc <- srv.ListenAndServe() }()
+	}
+	if !config.IsLoopback(cfg.AdminAddr) {
+		log.Warn("ADMIN_ADDR is not a loopback address: the admin API is plain HTTP; put a TLS-terminating proxy in front and restrict who can reach it",
+			"admin_addr", cfg.AdminAddr)
+	}
+	log.Info("listening", "agent_addr", cfg.HTTPAddr, "admin_addr", cfg.AdminAddr, "network", cfg.Network, "wallet", key.Address())
+	var serveErr error
+	select {
+	case serveErr = <-errc:
+		if errors.Is(serveErr, http.ErrServerClosed) {
+			serveErr = nil
+		}
+	case <-ctx.Done():
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, srv := range servers {
+		if err := srv.Shutdown(shutdownCtx); err != nil && serveErr == nil {
+			serveErr = err
+		}
+	}
+	return serveErr
+}
+
+func newServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      2 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
-	errc := make(chan error, 1)
-	go func() {
-		log.Info("listening", "addr", cfg.HTTPAddr, "network", cfg.Network, "wallet", key.Address())
-		errc <- srv.ListenAndServe()
-	}()
-	select {
-	case err := <-errc:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+}
+
+func adminKeyCreate(ctx context.Context, cfg config.Config, name string, stdout io.Writer) error {
+	if name == "" {
+		return errors.New("admin-key-create: -name is required")
+	}
+	pool, err := openDB(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	k, secret, err := admin.CreateKey(ctx, pool, name)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "admin key %s (%s)\nadmin key (shown once): %s\n", k.Name, k.ID, secret)
+	return err
+}
+
+func withDB(ctx context.Context, cfg config.Config, fn func(*pgxpool.Pool) error) error {
+	pool, err := openDB(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	return fn(pool)
+}
+
+func adminKeyList(ctx context.Context, db store.DBTX, stdout io.Writer) error {
+	keys, err := admin.ListKeys(ctx, db)
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		revoked := "active"
+		if k.RevokedAt != nil {
+			revoked = "revoked " + k.RevokedAt.UTC().Format(time.RFC3339)
+		}
+		if _, err := fmt.Fprintf(stdout, "%s\t%s\tcreated %s\t%s\n", k.Name, k.ID, k.CreatedAt.UTC().Format(time.RFC3339), revoked); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func adminKeyRevoke(ctx context.Context, db store.DBTX, name string, stdout io.Writer, log *slog.Logger) error {
+	if err := admin.RevokeKey(ctx, db, name); err != nil {
+		if errors.Is(err, admin.ErrKeyNotFound) {
+			return fmt.Errorf("admin-key-revoke: no unrevoked admin key named %q", name)
 		}
 		return err
-	case <-ctx.Done():
 	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	log.Info("admin key revoked", "name", name)
+	_, err := fmt.Fprintf(stdout, "admin key %s revoked\n", name)
+	return err
+}
+
+// errDrift: budgets-reconcile found a difference (exit status 1).
+var errDrift = errors.New("budgets-reconcile: the budget projection differs from the ledger")
+
+func budgetsReconcile(ctx context.Context, db store.DBTX, stdout io.Writer) error {
+	drift, err := budgets.Reconcile(ctx, db, uuid.Nil)
+	if err != nil {
+		return err
+	}
+	for _, d := range drift {
+		if _, err := fmt.Fprintln(stdout, d); err != nil {
+			return err
+		}
+	}
+	if len(drift) > 0 {
+		return fmt.Errorf("%w (%d rows)", errDrift, len(drift))
+	}
+	_, err = fmt.Fprintln(stdout, "budgets match the ledger")
+	return err
 }
 
 func openDB(ctx context.Context, cfg config.Config) (*pgxpool.Pool, error) {

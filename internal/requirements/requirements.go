@@ -51,9 +51,6 @@ const (
 	DefaultMinTimeout = 10 * time.Second
 )
 
-// ErrNoAcceptable: none of the seller's requirements passed the policy.
-var ErrNoAcceptable = errors.New("requirements: no acceptable payment requirement")
-
 // Policy decides which seller requirements the gateway may pay.
 type Policy struct {
 	Allowlist config.Allowlist
@@ -87,19 +84,25 @@ type Rejection struct {
 	Reason string `json:"reason"`
 }
 
-// Select returns the first acceptable requirement, in the seller's order of
-// preference, and the reasons the others before it were refused. It returns
-// ErrNoAcceptable (with every rejection) if none passes.
-func (p Policy) Select(accepts []types.PaymentRequirements) (Choice, []Rejection, error) {
-	var rejected []Rejection
+// Acceptable returns every acceptable requirement, in the seller's order of
+// preference, and the reasons the others were refused. The agent's spend
+// policy then picks among them (payments.Reserve), so a seller that lists a
+// payTo the policy does not pin first and a pinned one second is still paid
+// at the pinned one.
+func (p Policy) Acceptable(accepts []types.PaymentRequirements) ([]Choice, []Rejection) {
+	var (
+		ok       []Choice
+		rejected []Rejection
+	)
 	for i, r := range accepts {
 		c, err := p.Check(r)
-		if err == nil {
-			return c, rejected, nil
+		if err != nil {
+			rejected = append(rejected, Rejection{Index: i, Reason: err.Error()})
+			continue
 		}
-		rejected = append(rejected, Rejection{Index: i, Reason: err.Error()})
+		ok = append(ok, c)
 	}
-	return Choice{}, rejected, ErrNoAcceptable
+	return ok, rejected
 }
 
 // Check validates one requirement.

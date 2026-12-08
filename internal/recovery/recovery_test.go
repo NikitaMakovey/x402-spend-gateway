@@ -3,6 +3,7 @@ package recovery_test
 import (
 	"context"
 	"math/big"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -48,6 +49,8 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	payTo := pgtest.RandomAddress()
+	pgtest.PutPolicy(t, pool, agent.ID, pgtest.OpenRules("https://s.example", payTo))
 	token := pgtest.RandomAddress()
 	network := "eip155:1337"
 	allow := config.Allowlist{{Network: "eip155:1337", Address: strings.ToLower(token.Hex()), Decimals: 6,
@@ -62,7 +65,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	reserve := func() uuid.UUID {
 		choice, err := requirements.Policy{Allowlist: allow}.Check(types.PaymentRequirements{
-			Scheme: "exact", Network: network, Asset: token.Hex(), Amount: "10", PayTo: pgtest.RandomAddress().Hex(),
+			Scheme: "exact", Network: network, Asset: token.Hex(), Amount: "10", PayTo: payTo.Hex(),
 			MaxTimeoutSeconds: 60, Extra: map[string]any{"name": "USDC", "version": "2"},
 		})
 		if err != nil {
@@ -71,7 +74,8 @@ func newFixture(t *testing.T) *fixture {
 		var res payments.Reservation
 		if err := pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
 			res, err = payments.Reserve(t.Context(), tx, payments.ReserveRequest{AgentID: agent.ID, Wallet: key.Address(),
-				ResourceURL: "https://s.example/x", Origin: "https://s.example", Choice: choice, Now: time.Now()})
+				URL: &url.URL{Scheme: "https", Host: "s.example", Path: "/x"}, Resource: &types.ResourceInfo{URL: "https://s.example/x"},
+				Choices: []requirements.Choice{choice}, Now: time.Now()})
 			return err
 		}); err != nil {
 			t.Fatal(err)

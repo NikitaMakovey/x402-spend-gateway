@@ -124,3 +124,19 @@ func SetStatus(ctx context.Context, q store.DBTX, id uuid.UUID, status Status) e
 	}
 	return nil
 }
+
+// RotateKey replaces the agent's API key hash. The old key stops working at
+// once.
+func RotateKey(ctx context.Context, q store.DBTX, id uuid.UUID, apiKeyHash [32]byte) error {
+	tag, err := q.Exec(ctx, `UPDATE agents SET api_key_hash = $2 WHERE id = $1`, id, apiKeyHash[:])
+	if store.IsConstraint(err, store.CodeUniqueViolation, "") {
+		return ErrDuplicate
+	}
+	if err != nil {
+		return fmt.Errorf("agents: rotate key: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

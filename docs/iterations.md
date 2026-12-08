@@ -305,8 +305,8 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
     - [x] ADR-0004.
   - Ещё не сделано:
     - пополнение кошелька в ledger пока ручное (`spendgate fund`), его заменит индексатор И4;
-    - квота или rate limit на `/v1/fetch` per agent — вместе с бюджетами в И3;
-    - `cancelAuthorization` и состояние `cancelling` откладываются до И3;
+    - квота или rate limit на `/v1/fetch` per agent — бюджеты сделаны в И3, rate limit запросов ещё нет;
+    - `cancelAuthorization` и состояние `cancelling` откладывались до И3, но и в И3 не сделаны (см. «Ещё не сделано» И3);
     - демо на Amoy с реальной оплатой не прогонялось; проверены только `/healthz`, `eth_chainId` и отказы egress через публичный RPC.
 
 ### И3. Policy и мандаты (7–17 янв)
@@ -326,6 +326,51 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
   - тест «смена payTo не обходит лимит origin».
 - **Демо.** GIF: агент упирается в лимит, человек одобряет.
 - **Риски.** Соблазн написать DSL. Остаёмся на JSON.
+- **Статус (2026-12-09).**
+  - [x] JSON-правила (`internal/policy`): `per_payment_max`, `daily_max` (UTC-день), `max_window_s`, `mandate_threshold`, `allowed_assets`, `origins[]` с закреплёнными `pay_to`, своим `daily_max` и `url_prefixes`.
+    - Строгий разбор: неизвестные поля, ключи в другом регистре (`DAILY_MAX`) и повторённые ключи — ошибка.
+    - Контрагент — origin запрошенного URL в каноническом виде (нижний регистр, без точки в конце, punycode, порт без ведущих нулей). `payTo` должен быть закреплён за origin (дефект 4). `resource.url` из 402 должен совпадать с запрошенным URL. `url_prefixes` сравниваются по границам сегментов, пути с `.`/`..` (в том числе через `\` и `;`) запрещены.
+    - Чистая `Evaluate` → allow / deny с причиной / needs_mandate.
+    - Нет политики — платёж запрещён (`no_policy`).
+  - [x] Версии политик (`policies`): только добавление, одна активная.
+  - [x] Миграция `00005`: `policies`, `budgets`, `counterparty_usage`, `mandates`, `admin_keys`; у `payment_intents` появились `period_start` и `policy_version`.
+    - Бюджеты — проекция ledger: триггер на `ledger_transactions` в той же транзакции делает hold → held, post → held в spent, void → снятие held.
+    - `CHECK (spent + held <= limit)`; spent и held пишет только триггер.
+    - Триггер проверяет каждый hold по активной политике: версия политики, закреплённый `payTo`, `per_payment_max`, оба `daily_max`, порог без использованного мандата. Hold для intent не в `authorized` (в том числе в ожидании мандата) отвергается, день бюджета после hold заморожен.
+    - `budgets.Reconcile` сверяет проекцию с ledger; запуск — `spendgate budgets-reconcile` (код выхода 1 при расхождении, для cron).
+  - [x] `payments.Reserve`:
+    - блокирует строку агента (`FOR SHARE`, конфликтует с `policy.Put`), строку бюджета, затем строку контрагента (`FOR UPDATE`), потом читает активную политику и оценивает правила: политика, записанная во время резервирования, применяется к нему;
+    - deny → `403 policy_denied {reason}`;
+    - выше порога → `409 approval_required {mandate_id}` без hold;
+    - post и void двигают бюджет в той же транзакции.
+  - [x] Повтор после approve тем же `Idempotency-Key`:
+    - requirements продавца нормализуются заново и хэшируются; хэш должен совпасть с одобренным;
+    - сумма ≤ `max_amount`, мандат не истёк, политика без порога всё ещё разрешает;
+    - иначе мандат `superseded` и нужен новый.
+    - Мандат покрывает и сам запрос: метод и хэш запроса входят в `requirements_hash`; оператор видит метод, хэш и первые 256 байт тела.
+    - Мандаты истекают: `MANDATE_TTL`, recovery-джоб и ленивая проверка при повторе. Жизненный цикл охраняют триггеры БД.
+  - [x] Admin API на отдельном listener (`ADMIN_ADDR`, по умолчанию `127.0.0.1:8081`; общий порт с `HTTP_ADDR`, в том числе через wildcard-адрес, запрещён). Ключи `sga_…` хранятся хэшами в `admin_keys`; ключ агента → 403 (I9), и в `Authorization`, и в `X-Agent-Key`. На listener агента admin-маршрутов нет.
+    - Эндпоинты: агент, ротация ключа, политика и история версий, бюджет, мандаты list/get/approve/reject.
+    - CLI `cmd/spendctl`; ключи создаёт, показывает и отзывает `spendgate admin-key-create|admin-key-list|admin-key-revoke` (имя отозванного ключа можно выдать новому).
+  - [x] `GET /v1/budget` не показывает агенту порог мандата.
+  - [x] `GET /v1/budget` для агента.
+  - [x] ADR-0005 (off-chain политика против session keys, ERC-7710 и OMS); threat model, README и CHANGELOG пополнены.
+  - DoD:
+    - [x] race-тест: 100 горутин, 0 overspend. `internal/payments` `TestConcurrentReservationsNeverOverspend`: две волны по 100 на пуле из 104 соединений (все 100 транзакций одновременно ждут строку бюджета), параллельно post и void, наблюдатель проверяет `spent + held ≤ limit`, отказы первой волны проверяются на обоснованность, потом проекция сверяется с ledger. `TestReserveWaitsForConcurrentPolicyPut`: резервирование во время открытого `policy.Put` ждёт и применяет новую версию. В e2e `TestGatewayConcurrentFetchesRespectDailyLimit`: 100 параллельных `/v1/fetch`, оплачено ровно 5;
+    - [x] табличные тесты правил (`internal/policy` `TestEvaluate`, `TestParseRejects`, `TestResourceMatches`);
+    - [x] «сверх порога → pending → approve → платёж проходит» (`TestGatewayMandateApproveThenPays`, на simulated chain до settled);
+    - [x] «цена выросла после approve → отказ, новый мандат» (`TestGatewayPriceIncreaseAfterApprove`, `internal/payments` `TestMandatePriceChangedAfterApproval`);
+    - [x] «ключ агента на admin API → 403» (`TestGatewayAgentKeyOnAdminAPI`, `internal/admin` `TestAgentKeyIsForbidden`); отзыв и ротация admin-ключа (`TestAdminKeyRevokeAndRotate`, `cmd/gateway` `TestAdminKeyCommands`);
+    - [x] «смена payTo не обходит лимит origin» (`TestGatewayPayToRotationDoesNotBypassOriginLimit`, `internal/payments` `TestPayToRotationDoesNotBypassOriginLimit`);
+    - [x] void снимает бюджет, post переводит held в spent, проекция равна ledger (`TestBudgetFollowsHoldPostVoid`, `TestReconcileDetectsDrift`, e2e `TestGatewayPaysAndSettles`, `TestGatewayUnsettledAuthorizationVoided`).
+  - Ещё не сделано:
+    - демо-GIF;
+    - rate limit запросов на `/v1/fetch` per agent: бюджеты ограничивают деньги, но не число запросов;
+    - `cancelAuthorization` и состояние `cancelling` по-прежнему отложены;
+    - бюджеты только по UTC-дням и в атомарных единицах одного asset; скользящие окна и пересчёт между asset — позже;
+    - уведомления оператору о новых мандатах (сейчас только `spendctl mandates list`);
+    - в день обновления до И3 расходы, сделанные до обновления (intent без `period_start`), не входят в бюджет этого UTC-дня;
+    - отдельного дневного порога одобрения на origin нет: дробление покупки на платежи ниже порога ограничивают только `daily_max` (порог агенту не показывается).
 
 ### И5. MCP, тонкий слой (18–20 янв)
 - **Состав.** Инструменты `pay` (fetch через gateway), `get_budget`, `request_mandate` (одобрить не умеет), транспорт stdio. Версия go-sdk закреплена.

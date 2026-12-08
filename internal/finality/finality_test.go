@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -96,6 +97,7 @@ func setup(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pgtest.PutPolicy(t, pool, agent.ID, pgtest.OpenRules(origin, chain.Seller.Address))
 	asset := ledger.Asset{Network: string(chain.Network), Token: chain.Token}
 	if err := pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
 		_, err := ledger.Fund(t.Context(), tx, ledger.FundRequest{
@@ -130,8 +132,8 @@ func (e *env) signedIntent(t *testing.T, timeout int) signer.Signed {
 	var res payments.Reservation
 	if err := pgx.BeginFunc(t.Context(), e.pool, func(tx pgx.Tx) error {
 		res, err = payments.Reserve(t.Context(), tx, payments.ReserveRequest{
-			AgentID: e.agent.ID, Wallet: e.chain.Agent.Address, ResourceURL: origin + "/paid", Origin: origin,
-			Choice: choice, Now: time.Now(),
+			AgentID: e.agent.ID, Wallet: e.chain.Agent.Address, URL: mustURL(origin + "/paid"),
+			Resource: &x402types.ResourceInfo{URL: origin + "/paid"}, Choices: []requirements.Choice{choice}, Now: time.Now(),
 		})
 		return err
 	}); err != nil {
@@ -313,7 +315,8 @@ func TestPollerSkipsUnsigned(t *testing.T) {
 	}
 	if err := pgx.BeginFunc(t.Context(), e.pool, func(tx pgx.Tx) error {
 		_, err := payments.Reserve(t.Context(), tx, payments.ReserveRequest{
-			AgentID: e.agent.ID, Wallet: e.chain.Agent.Address, ResourceURL: origin, Origin: origin, Choice: choice, Now: time.Now(),
+			AgentID: e.agent.ID, Wallet: e.chain.Agent.Address, URL: mustURL(origin + "/paid"),
+			Resource: &x402types.ResourceInfo{URL: origin + "/paid"}, Choices: []requirements.Choice{choice}, Now: time.Now(),
 		})
 		return err
 	}); err != nil {
@@ -416,4 +419,12 @@ func TestPollerBatchesRoundRobin(t *testing.T) {
 		}
 	}
 	e.requireState(t, pendingIntent.Intent.ID, intents.StateSubmitted)
+}
+
+func mustURL(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil {
+		panic(err)
+	}
+	return u
 }

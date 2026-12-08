@@ -6,6 +6,7 @@ down:
 	docker compose down -v
 build:
 	go build -o bin/spendgate ./cmd/gateway
+	go build -o bin/spendctl ./cmd/spendctl
 # The binary reads only the environment: load .env (if present) first.
 run:
 	set -a; if [ -f .env ]; then . ./.env; fi; set +a; go run ./cmd/gateway
@@ -17,7 +18,8 @@ test:
 # Only the Postgres-backed packages; fails instead of skipping without a database.
 # RAPID_CHECKS=500 make db-test runs the ledger property test longer.
 DB_PKGS := ./internal/store/... ./internal/agents/... ./internal/intents/... ./internal/ledger/... ./internal/idempotency/... \
-	./internal/signer/... ./internal/finality/... ./internal/recovery/... ./test/e2e/...
+	./internal/signer/... ./internal/finality/... ./internal/recovery/... ./internal/budgets/... ./internal/payments/... \
+	./internal/mandates/... ./internal/admin/... ./cmd/gateway/... ./test/e2e/...
 db-test:
 	SPENDGATE_REQUIRE_DB=1 go test -race -count=1 $(DB_PKGS)
 # Applies the embedded migrations to DATABASE_URL (e.g. after `make up`).

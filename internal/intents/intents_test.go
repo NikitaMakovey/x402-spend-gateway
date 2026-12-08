@@ -130,6 +130,14 @@ func TestDatabaseEnforcesStateMachine(t *testing.T) {
 			driveTo(t, pool, in.ID, from)
 			_, err := pool.Exec(ctx, `UPDATE payment_intents SET state = $2 WHERE id = $1`, in.ID, to)
 			allowed := intents.CanTransition(from, to)
+			if from == intents.StateApprovalRequired && to == intents.StateAuthorized {
+				// Allowed by the state machine, but only through an approved
+				// mandate used in the same transaction (00005).
+				if !store.IsConstraint(err, store.CodeCheckViolation, "payment_intents_mandate") {
+					t.Errorf("%s -> %s without a mandate: err = %v, want payment_intents_mandate", from, to, err)
+				}
+				continue
+			}
 			if allowed && err != nil {
 				t.Errorf("%s -> %s rejected: %v", from, to, err)
 			}

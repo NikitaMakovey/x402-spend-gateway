@@ -27,6 +27,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/examples/seller"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/admin"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/agents"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/config"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/egress"
@@ -36,6 +37,7 @@ import (
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/intents"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/payments"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/policy"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/recovery"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/requirements"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/signer"
@@ -65,6 +67,14 @@ type gwOptions struct {
 	hooks        gateway.Hooks
 	strictEgress bool // production egress options: https only, nothing private
 	noFunding    bool
+	// rules is the agent's policy; nil means pgtest.OpenRules for the seller.
+	rules    func(e *gwEnv) policy.Rules
+	noPolicy bool // the agent has no policy at all
+	// altPrice, if set, is a second seller price, served while e.altPrice is
+	// true (a price change between two requests).
+	altPrice int64
+	// altPayTo is the alternate seller's payTo; zero means chain.Seller.
+	altPayTo common.Address
 }
 
 // gwEnv is a running gateway in front of the demo seller, on a simulated
@@ -83,6 +93,9 @@ type gwEnv struct {
 	idemClock  *clock       // idempotency locks
 	poller     *finality.Poller
 	recovery   *recovery.Job
+	useAlt     atomic.Bool   // serve gwOptions.altPrice
+	admin      *admin.Client // the admin listener, with an admin key
+	adminURL   string
 }
 
 func newGateway(t *testing.T, o gwOptions) *gwEnv {
@@ -105,13 +118,29 @@ func newGateway(t *testing.T, o gwOptions) *gwEnv {
 	if err != nil {
 		t.Fatalf("seller: %v", err)
 	}
+	alt := h
+	if o.altPrice != 0 {
+		altPayTo := chain.Seller.Address
+		if o.altPayTo != (common.Address{}) {
+			altPayTo = o.altPayTo
+		}
+		if alt, err = seller.NewHandler(t.Context(), seller.Config{
+			Asset: asset, PayTo: altPayTo.Hex(), Amount: big.NewInt(o.altPrice).String(), Facilitator: facilitator,
+		}); err != nil {
+			t.Fatalf("seller: %v", err)
+		}
+	}
 	if o.sellerWrap != nil {
-		h = o.sellerWrap(h)
+		h, alt = o.sellerWrap(h), o.sellerWrap(alt)
 	}
 	e := &gwEnv{chain: chain, pool: pool, gwClock: &clock{}, idemClock: &clock{}}
 	sellerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(gateway.HeaderPaymentSignature) != "" {
 			e.paidHits.Add(1)
+		}
+		if e.useAlt.Load() {
+			alt.ServeHTTP(w, r)
+			return
 		}
 		h.ServeHTTP(w, r)
 	}))
@@ -130,6 +159,13 @@ func newGateway(t *testing.T, o gwOptions) *gwEnv {
 	e.asset = ledger.Asset{Network: string(chain.Network), Token: chain.Token}
 	if !o.noFunding {
 		e.fund(t, testchain.DefaultAgentFunds)
+	}
+	rules := pgtest.OpenRules(e.origin, chain.Seller.Address)
+	if o.rules != nil {
+		rules = o.rules(e)
+	}
+	if !o.noPolicy {
+		pgtest.PutPolicy(t, pool, e.agent.ID, rules)
 	}
 
 	allow := config.Allowlist{chain.Asset()}
@@ -162,7 +198,21 @@ func newGateway(t *testing.T, o gwOptions) *gwEnv {
 		DB: pool, Head: finality.FinalizedTag{Client: chain.Client}, Chain: chain, Network: string(chain.Network),
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	e.recovery = &recovery.Job{DB: pool, After: time.Millisecond}
+	e.recovery = &recovery.Job{DB: pool, After: time.Millisecond, Now: e.gwClock.Now}
+
+	adm, err := admin.New(admin.Config{DB: pool, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DefaultWallet: chain.Agent.Address, CanSign: func(common.Address) bool { return true }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admSrv := httptest.NewServer(adm.Handler())
+	t.Cleanup(admSrv.Close)
+	_, adminKey, err := admin.CreateKey(t.Context(), pool, "e2e-"+uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.adminURL = admSrv.URL
+	e.admin = &admin.Client{BaseURL: admSrv.URL, Key: adminKey}
 	return e
 }
 
@@ -364,6 +414,10 @@ func TestGatewayPaysAndSettles(t *testing.T) {
 	available, held := e.requireLedgerMatchesChain(t)
 	if available.Int64() != testchain.DefaultAgentFunds-price || held.Sign() != 0 || e.expense(t).Int64() != price {
 		t.Fatalf("available %s, held %s, expense %s", available, held, e.expense(t))
+	}
+	// Post moved the budget from held to spent.
+	if b := e.requireProjectionMatchesLedger(t); b.Held.Sign() != 0 || b.Spent.Int64() != price {
+		t.Fatalf("budget after post = %+v", b)
 	}
 
 	// Retry: the stored response, byte for byte; no new nonce, hold or payment.
@@ -736,6 +790,10 @@ func TestGatewayUnsettledAuthorizationVoided(t *testing.T) {
 	if e.expense(t).Sign() != 0 {
 		t.Fatalf("expense = %s", e.expense(t))
 	}
+	// Void released the day's budget (DoD: void releases budget).
+	if b := e.requireProjectionMatchesLedger(t); b.Held.Sign() != 0 || b.Spent.Sign() != 0 {
+		t.Fatalf("budget after void = %+v", b)
+	}
 }
 
 func TestGatewayInsufficientFunds(t *testing.T) {
@@ -877,7 +935,7 @@ func TestGatewayRefusesForwardingAPIKey(t *testing.T) {
 	e := newGateway(t, gwOptions{sellerWrap: func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
-			if strings.Contains(fmt.Sprint(r.Header, r.URL.String(), string(body)), "sgk_") {
+			if s := fmt.Sprint(r.Header, r.URL.String(), string(body)); strings.Contains(s, "sgk_") || strings.Contains(s, "sga_") {
 				leaked.Add(1)
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
@@ -892,6 +950,7 @@ func TestGatewayRefusesForwardingAPIKey(t *testing.T) {
 		"percent-encoded":      {URL: e.sellerURL + "?k=" + strings.ReplaceAll(e.apiKey, "_", "%5F")},
 		"body":                 {URL: e.sellerURL, Method: http.MethodPost, Body: `{"note":"` + e.apiKey + `"}`},
 		"another agent's key":  {URL: e.sellerURL, Headers: map[string]string{"Authorization": "Bearer " + otherKey}},
+		"an admin key":         {URL: e.sellerURL, Headers: map[string]string{"X-Token": e.admin.Key}},
 	} {
 		requireStatus(t, e.fetch(t, "key-"+name, req), http.StatusBadRequest, gateway.CodeCredentialInRequest)
 	}

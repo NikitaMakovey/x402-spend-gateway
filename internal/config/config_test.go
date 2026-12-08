@@ -3,6 +3,7 @@ package config
 import (
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestLookupAsset(t *testing.T) {
@@ -51,7 +52,7 @@ func TestAllowlistIsolatedFromDefaults(t *testing.T) {
 func TestFromEnv(t *testing.T) {
 	for _, k := range []string{"HTTP_ADDR", "DATABASE_URL", "NETWORK", "RPC_URL", "AMOY_RPC", "SIGNER_KEY_FILE",
 		"SIGNER_KEYSTORE_FILE", "SIGNER_KEYSTORE_PASSWORD_FILE", "MIGRATE_ON_START", "MAX_TIMEOUT_SECONDS",
-		"POLL_INTERVAL", "RECOVERY_AFTER", "FINALITY_DEPTH", "EGRESS_PORTS"} {
+		"POLL_INTERVAL", "RECOVERY_AFTER", "FINALITY_DEPTH", "EGRESS_PORTS", "ADMIN_ADDR", "MANDATE_TTL"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("AMOY_RPC", "https://amoy.example")
@@ -71,6 +72,10 @@ func TestFromEnv(t *testing.T) {
 	if c.HTTPAddr != "127.0.0.1:8080" || !slices.Equal(c.EgressPorts, []uint16{443}) {
 		t.Fatalf("defaults: addr %q, egress ports %v", c.HTTPAddr, c.EgressPorts)
 	}
+	// The admin API has its own loopback listener.
+	if c.AdminAddr != "127.0.0.1:8081" || c.MandateTTL != time.Hour {
+		t.Fatalf("defaults: admin addr %q, mandate TTL %s", c.AdminAddr, c.MandateTTL)
+	}
 	t.Setenv("EGRESS_PORTS", "443, 8443")
 	if c, err := FromEnv(); err != nil || !slices.Equal(c.EgressPorts, []uint16{443, 8443}) {
 		t.Fatalf("EGRESS_PORTS: %v, %v", c.EgressPorts, err)
@@ -86,7 +91,8 @@ func TestFromEnv(t *testing.T) {
 
 	for k, v := range map[string]string{
 		"MAX_TIMEOUT_SECONDS": "0", "POLL_INTERVAL": "soon", "MIGRATE_ON_START": "maybe", "FINALITY_DEPTH": "-1",
-		"EGRESS_PORTS": "443,70000",
+		"EGRESS_PORTS": "443,70000", "MANDATE_TTL": "-1h",
+		"ADMIN_ADDR": "127.0.0.1:8080", // same listener as the agent API
 	} {
 		t.Run(k, func(t *testing.T) {
 			t.Setenv(k, v)
@@ -95,6 +101,12 @@ func TestFromEnv(t *testing.T) {
 			}
 		})
 	}
+	t.Run("admin on the agent port via a wildcard", func(t *testing.T) {
+		t.Setenv("ADMIN_ADDR", ":8080") // HTTP_ADDR defaults to 127.0.0.1:8080
+		if _, err := FromEnv(); err == nil {
+			t.Fatal("ADMIN_ADDR=:8080 accepted next to HTTP_ADDR=127.0.0.1:8080")
+		}
+	})
 	t.Run("both key sources", func(t *testing.T) {
 		t.Setenv("SIGNER_KEY_FILE", "/k")
 		t.Setenv("SIGNER_KEYSTORE_FILE", "/ks")
@@ -108,4 +120,41 @@ func TestFromEnv(t *testing.T) {
 			t.Fatal("accepted a keystore without a password file")
 		}
 	})
+}
+
+// The admin and agent listeners must not overlap even when the strings
+// differ: on some systems ":8080" and "127.0.0.1:8080" both bind, and the
+// admin API would answer on the agent's port.
+func TestSameListener(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"127.0.0.1:8080", "127.0.0.1:8080", true},
+		{":8080", "127.0.0.1:8080", true},
+		{"0.0.0.0:8080", "127.0.0.1:8080", true},
+		{"[::]:8080", "127.0.0.1:8080", true},
+		{"127.0.0.1:8080", ":8080", true},
+		{"127.0.0.1:08080", "127.0.0.1:8080", true},
+		{"LOCALHOST:8080", "localhost:8080", true},
+		{"127.0.0.1:8081", "127.0.0.1:8080", false},
+		{"127.0.0.1:8080", "10.0.0.1:8080", false},
+		{":8081", ":8080", false},
+	} {
+		got, err := SameListener(c.a, c.b)
+		if err != nil || got != c.want {
+			t.Errorf("SameListener(%q, %q) = %v, %v; want %v", c.a, c.b, got, err, c.want)
+		}
+	}
+	if _, err := SameListener("8080", ":8080"); err == nil {
+		t.Error("an address without a port was accepted")
+	}
+	for addr, want := range map[string]bool{
+		"127.0.0.1:8081": true, "[::1]:8081": true, "localhost:8081": true,
+		":8081": false, "0.0.0.0:8081": false, "10.0.0.1:8081": false,
+	} {
+		if got := IsLoopback(addr); got != want {
+			t.Errorf("IsLoopback(%q) = %v", addr, got)
+		}
+	}
 }

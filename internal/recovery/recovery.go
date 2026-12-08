@@ -18,7 +18,9 @@
 //
 // The Job also deletes expired idempotency keys (and the seller responses
 // stored with them) when Idempotency is set; otherwise they would only be
-// forgotten lazily, when the same key is used again.
+// forgotten lazily, when the same key is used again. And it expires mandates
+// past their expires_at, with their approval_required intents (the gateway
+// also expires them lazily when the agent retries).
 package recovery
 
 import (
@@ -35,6 +37,7 @@ import (
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/idempotency"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/intents"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/mandates"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
 )
 
@@ -56,7 +59,9 @@ type Job struct {
 	Interval time.Duration
 	// Idempotency, if set, has its expired keys deleted on every tick.
 	Idempotency *idempotency.Store
-	Log         *slog.Logger
+	// Now is the clock for mandate expiry; nil means time.Now.
+	Now func() time.Time
+	Log *slog.Logger
 }
 
 // Run ticks until ctx is done.
@@ -85,11 +90,20 @@ func (j *Job) Run(ctx context.Context) error {
 }
 
 // Tick voids every stale unsigned hold and returns how many it voided, then
-// deletes expired idempotency keys.
+// expires due mandates and deletes expired idempotency keys.
 func (j *Job) Tick(ctx context.Context) (int, error) {
 	voided, err := j.voidStale(ctx)
 	if err != nil && ctx.Err() != nil {
 		return voided, err
+	}
+	now := time.Now
+	if j.Now != nil {
+		now = j.Now
+	}
+	if n, merr := mandates.ExpireDue(ctx, j.DB, now()); merr != nil {
+		err = errors.Join(err, fmt.Errorf("recovery: %w", merr))
+	} else if n > 0 {
+		j.log().Info("expired mandates", "count", n)
 	}
 	if j.Idempotency != nil {
 		n, derr := j.Idempotency.DeleteExpired(ctx, j.DB)

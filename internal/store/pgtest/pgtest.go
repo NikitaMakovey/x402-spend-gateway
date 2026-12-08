@@ -8,8 +8,12 @@
 // order of preference:
 //
 //   - SPENDGATE_TEST_DATABASE_URL: an existing server (e.g. `make up`); a fresh
-//     database is created on it for this binary and dropped afterwards;
-//   - a postgres:17-alpine container started with testcontainers-go.
+//     database is created on it for this binary and dropped afterwards. The
+//     concurrency tests open up to ~110 connections per test binary, and
+//     `go test ./...` runs binaries in parallel: give the server a
+//     max_connections well above the default 100;
+//   - a postgres:17-alpine container started with testcontainers-go, with
+//     max_connections = MaxConnections.
 //
 // When neither is available (no docker), tests calling Pool are skipped, unless
 // SPENDGATE_REQUIRE_DB is set (CI sets it), in which case Main fails.
@@ -23,13 +27,16 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/url"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
@@ -37,6 +44,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/agents"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/policy"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
 )
 
@@ -49,6 +57,10 @@ const (
 // Image is the Postgres image used when no external database is configured.
 // Same major version as docker-compose.yml.
 const Image = "postgres:17-alpine"
+
+// MaxConnections is the container's max_connections: room for a test that
+// runs a hundred transactions at once next to the shared pool.
+const MaxConnections = 300
 
 var (
 	pool       *pgxpool.Pool
@@ -123,6 +135,48 @@ func NewAgent(tb testing.TB, q store.DBTX) agents.Agent {
 	return a
 }
 
+// Unlimited is a per-payment and daily limit no test reaches.
+var Unlimited = func() policy.Amount {
+	v, _ := new(big.Int).SetString("1000000000000000000000000000000", 10)
+	return policy.NewAmount(v)
+}()
+
+// OpenRules is a policy that lets the agent pay origin at any of payTo
+// without practical limits or mandates.
+func OpenRules(origin string, payTo ...common.Address) policy.Rules {
+	pins := make([]string, len(payTo))
+	for i, p := range payTo {
+		pins[i] = p.Hex()
+	}
+	raw, err := json.Marshal(map[string]any{
+		"per_payment_max": Unlimited, "daily_max": Unlimited,
+		"origins": []map[string]any{{"origin": origin, "pay_to": pins}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	r, err := policy.Parse(raw)
+	if err != nil {
+		panic(err)
+	}
+	return r
+}
+
+// PutPolicy stores rules as the agent's active policy and returns its version.
+func PutPolicy(tb testing.TB, db store.TxBeginner, agentID uuid.UUID, rules policy.Rules) int {
+	tb.Helper()
+	var v policy.Version
+	err := store.InTx(context.Background(), db, func(tx pgx.Tx) error {
+		var err error
+		v, err = policy.Put(context.Background(), tx, agentID, rules, "pgtest")
+		return err
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return v.Version
+}
+
 func provision(ctx context.Context) (dsn string, teardown func(), err error) {
 	if base := os.Getenv(EnvDatabaseURL); base != "" {
 		return createDatabase(ctx, base)
@@ -185,6 +239,7 @@ func startContainer(ctx context.Context) (dsn string, teardown func(), err error
 		postgres.WithUsername("spendgate"),
 		postgres.WithPassword("spendgate"),
 		postgres.BasicWaitStrategies(),
+		testcontainers.WithCmdArgs("-c", fmt.Sprintf("max_connections=%d", MaxConnections)),
 	)
 	teardown = func() { _ = testcontainers.TerminateContainer(ctr) }
 	if err != nil {

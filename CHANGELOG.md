@@ -5,6 +5,97 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [v0.0.4] - 2026-12-09 — I3: Policy engine and mandates
+
+I3: policy engine and human-approved mandates, the admin API and `spendctl`.
+
+### Added
+- `internal/policy`: versioned JSON rules per agent.
+  - Fields: `per_payment_max`, `daily_max` (UTC day), `max_window_s`, `mandate_threshold`, `allowed_assets`, and `origins[]` with `origin`, pinned `pay_to[]`, `daily_max` and `url_prefixes[]`.
+  - Parsing is strict: unknown fields, keys that differ from a field name only in case, duplicate keys and non-canonical amounts are refused (encoding/json alone would store the last of two `daily_max` keys).
+  - Origins are canonical (lower case, no trailing dot, punycode, a numeric port without leading zeros, default port dropped), so one server is one counterparty; policy origins that collide after canonicalization are refused.
+  - `url_prefixes` match on segment boundaries (`/v1` does not allow `/v1evil`), and a path with a `.` or `..` segment, also behind `\` or `;`, is refused.
+  - `Evaluate(rules, payment, usage)` is pure and returns `allow`, `deny` with a reason, or `needs_mandate`. A payment without a URL or with a non-positive amount is `invalid_payment`.
+  - The counterparty is the origin of the requested URL. `payTo` must be pinned for that origin (defect 4). `resource.url` in `PAYMENT-REQUIRED` must match the requested URL (host, port and path; an `http` claim behind a TLS proxy is accepted).
+  - `policy.Put` stores a new version and deactivates the old one, keeping one active version. It also refreshes today's budget limits. `policy.History` lists the versions.
+- Migration `00005_policy_mandates.sql`:
+  - `admin_keys`: SHA-256 hashes; a key can only be revoked, once; a name is unique among unrevoked keys, so a revoked operator name can be given to a new key.
+  - `policies`: append-only versions, one active.
+  - `budgets` (agent, UTC day) and `counterparty_usage` (agent, day, origin), each with `CHECK (spent + held <= limit_amount)`.
+  - `mandates` (with the paid request's method, request hash and a body preview), plus `payment_intents.period_start` and `policy_version`.
+  - Budgets are a projection of the ledger. An `AFTER INSERT` trigger on `ledger_transactions` moves them in the same transaction: hold → `held`, post → `held` to `spent`, void → `held` released. Only that trigger can change `spent`/`held`. Rows cannot be deleted or re-keyed.
+  - A hold of an agent with a policy must carry a budget period, and its intent must be `authorized`. No hold is accepted for an intent waiting for approval. An intent's budget period and policy version are frozen once it has a hold.
+  - The trigger checks every budgeted hold against the agent's active policy (`budgets_policy`): the intent's policy version must be the active one, the origin listed with the `payTo` pinned, the amount within `per_payment_max`, `spent + held` within the daily and the origin's `daily_max`, and an amount above `mandate_threshold` needs the intent's approved mandate, used in the same transaction.
+  - Mandate lifecycle guards: immutable terms and decision; `pending → approved|rejected|expired|superseded`, `approved → expired|superseded`; approval and use only before `expires_at`; used once.
+  - A deferred trigger lets an intent move `approval_required → authorized` only with an approved mandate, consumed in the same transaction, that covers the amount.
+- `internal/budgets`:
+  - `Lock` takes `FOR UPDATE` locks in a fixed order (budget row first, then counterparty row) and refreshes limits as `greatest(policy, spent + held)`.
+  - `Get` and `Summarize`.
+  - `Reconcile` recomputes both levels from the ledger and lists any drift.
+  - `IsBackstop` recognizes a hold the database refused (stored limit or active policy).
+- `internal/mandates`:
+  - `Hash`: SHA-256 over a domain tag and the length-prefixed normalized scheme, network, asset, `payTo`, amount, origin, resource URL, HTTP method and request hash (the `Idempotency-Key` hash of method, URL, headers and body).
+  - `Preview`: the first 256 bytes of the request body (UTF-8 text only), shown to the operator.
+  - `Create`, `Approve`, `Reject`, `Expire`, `Supersede`, `Consume`, `List`, and `ExpireDue` (called by the recovery job).
+- `payments.Reserve` enforces the policy:
+  - It locks the agent row (`FOR SHARE`, which conflicts with `policy.Put`), then the budget, reads the active policy, evaluates every acceptable requirement in the seller's order, and holds, or stops at `approval_required` with a pending mandate and no hold. A policy put while a reservation runs therefore applies to it.
+  - A hold the database refuses under the active policy is a denial (`policy_backstop`), not a 500.
+  - On retry, an approved mandate whose hash still matches is consumed and the same intent is authorized. The policy is evaluated again, apart from the threshold.
+  - A changed hash supersedes the mandate, fails its intent and needs a new mandate.
+- Gateway:
+  - `403 policy_denied` with a `reason`.
+  - The mandate binds the request: its method, request hash and body preview are passed to `Reserve`.
+  - `409 approval_required` with `mandate_id` (also in `Spendgate-Mandate-Id`). It is not stored, so the same `Idempotency-Key` resumes after the approval. A changed price adds `superseded_mandate_id`.
+  - `403 mandate_rejected` and `410 mandate_expired`.
+  - `GET /v1/budget`: the agent's own limits and usage for today, without the mandate threshold (an agent that knows it could split a purchase into payments just below it).
+- `internal/admin`: the admin API, on its own listener (`ADMIN_ADDR`, default `127.0.0.1:8081`).
+  - Create an agent, rotate an agent key, get or put a policy, list policy versions, get a budget, list, get, approve or reject mandates.
+  - A mandate shows the paid request's method, request hash and body preview. A rejection's note is returned to the agent.
+  - Admin keys only (`sga_…`, `Authorization: Bearer`). An agent key gets 403 (I9), as a bearer token or in `X-Agent-Key`.
+  - Also a Go `Client`.
+- `cmd/spendctl`: admin CLI with `agent create|rotate-key`, `policy set|get|history`, `budget`, `mandates list|get|approve|reject`. Settings: `SPENDCTL_ADDR`, `SPENDCTL_ADMIN_KEY_FILE` / `SPENDCTL_ADMIN_KEY`.
+- `spendgate admin-key-create -name N` creates an admin key and prints it once; `admin-key-list` lists keys; `admin-key-revoke -name N` revokes one (a leaked key is revoked without SQL).
+- `spendgate budgets-reconcile` compares the budget projection with the ledger and exits 1 on drift (for cron).
+- Settings: `ADMIN_ADDR`, `MANDATE_TTL` (default 1h). `ADMIN_ADDR` may not share a port with `HTTP_ADDR`, also through a wildcard address (`:8080` next to `127.0.0.1:8080`); a non-loopback `ADMIN_ADDR` is logged as a warning.
+- ADR-0005: off-chain policy and mandates vs onchain session keys, ERC-7710 and OMS.
+- Tests:
+  - table tests of the rules;
+  - 100 goroutines, each on its own connection, reserving against one daily limit while earlier holds are posted and voided: no overspend, the first wave's denials all justified, projection equal to the ledger (`internal/payments` `TestConcurrentReservationsNeverOverspend`);
+  - a reservation started while a policy put is open waits for it and is evaluated under the new version (`TestReserveWaitsForConcurrentPolicyPut`);
+  - a mandate covers the request's method and body (`TestMandateCoversTheRequest`);
+  - the database backstops, each with its SQLSTATE and constraint: limits, the active-policy check of holds, holds of unauthorized intents, frozen budget days, mandate lifecycle (`internal/budgets`, `internal/mandates`);
+  - strict policy parsing, origin canonicalization, segment-aware `url_prefixes`;
+  - the admin/agent listener overlap check (`internal/config` `TestSameListener`);
+  - admin auth and endpoints, admin key revocation and rotation (`internal/admin`, `cmd/gateway`);
+  - e2e on the simulated chain:
+    - above the threshold → pending → approve → paid and settled;
+    - price raised after approval → refused, new mandate;
+    - reject and expiry;
+    - agent key on the admin API → 403, and admin routes absent on the agent listener;
+    - `payTo` rotation does not bypass the origin limit;
+    - 100 concurrent fetches against a limit of five payments → exactly five paid;
+    - post moves held to spent and void releases the budget;
+    - no policy → denied;
+    - `/v1/budget` without the threshold.
+
+### Changed
+- Every payment needs an active policy. Agents without one are denied (`no_policy`). After upgrading, every agent is denied until an operator puts its policy (`spendctl policy set`).
+- Upgrade note: intents created before I3 have no budget day and are not projected. On the UTC day of the upgrade, what an agent held or paid before the upgrade does not count toward that day's `daily_max`, so it can spend up to a full `daily_max` more that day. Upgrade at the start of a UTC day, or put a lower first-day policy.
+- `requirements.Policy.Select` and `ErrNoAcceptable` are removed; `requirements.Policy.Acceptable` returns every acceptable requirement in the seller's order.
+- `payments.ReserveRequest` takes the requested `URL`, all acceptable `Choices`, the seller's `Resource`, an optional `Resume` intent, and the request's `Method`, `RequestHash` and `Body` (for the mandate).
+- The recovery job also expires due mandates.
+- `make db-test` covers the budgets, payments, mandates, admin and `cmd/gateway` packages. `make build` also builds `bin/spendctl`.
+- Test Postgres (`pgtest` container and `docker-compose.yml`) runs with `max_connections=300`, so a hundred transactions can run at once.
+- `docs/threat-model.md`: I3 rows (limit bypass by `payTo` rotation or origin spelling, price or request change after approval, agent key compromise, admin key leak, concurrent overspend and policy changes, missing policy, forged approvals), with their tests.
+- ADR-0004: the stale I2 notes on requirement selection and cancellation point to I3.
+
+### Security
+- The gateway does not sign, hold or send anything for a payment its policy denies. A pending mandate reserves nothing.
+- An approval covers exactly the terms that were approved. Any change of price, `payTo`, asset, network, origin, resource, method, headers or body needs a new approval.
+- A policy change (a lowered limit, a removed origin or `payTo`) applies to every reservation that commits after it; the database refuses a hold under a policy version that is no longer active.
+- Agent keys cannot use the admin API, and the admin routes are not served on the agent listener.
+- Requests carrying anything shaped like an admin key (`sga_…`) are refused like agent keys (`credential_in_request`).
+
 ## [v0.0.3] - 2026-12-09 — I2: Gateway core
 
 I2: gateway core. Part A is the data layer. Part B is the agent-facing egress proxy with its own `exact` client, the signer, the finality poller and the recovery job.
@@ -177,7 +268,8 @@ Code scope of I1 is complete. The upstream draft PR (onchain check of default-as
 ### Verified
 - `x402BatchSettlement` is deployed on Polygon Amoy at `0x4020074e9dF2ce1deE5A9C1b5c3f541D02a10003` (`eth_getCode` non-empty, 2026-12-08).
 
-[Unreleased]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.3...HEAD
+[Unreleased]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.4...HEAD
+[v0.0.4]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.3...v0.0.4
 [v0.0.3]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.2...v0.0.3
 [v0.0.2]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.1...v0.0.2
 [v0.0.1]: https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.1

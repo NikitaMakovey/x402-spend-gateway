@@ -8,6 +8,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -62,7 +63,11 @@ type Config struct {
 	// HTTPAddr is the agent API listen address. It defaults to loopback: the
 	// API is plain HTTP with bearer keys, so expose it only behind a
 	// TLS-terminating proxy.
-	HTTPAddr       string
+	HTTPAddr string
+	// AdminAddr is the admin API listen address (ADMIN_ADDR, default
+	// 127.0.0.1:8081). It must differ from HTTPAddr: agent and admin APIs
+	// never share a listener (I9).
+	AdminAddr      string
 	DatabaseURL    string
 	Network        x402.Network
 	RPCURL         string
@@ -90,12 +95,16 @@ type Config struct {
 	// EgressPorts are the destination ports agents may fetch (EGRESS_PORTS,
 	// comma-separated; default 443).
 	EgressPorts []uint16
+	// MandateTTL is how long a mandate waits for a decision and, once
+	// approved, for the agent's retry (MANDATE_TTL, default 1h).
+	MandateTTL time.Duration
 }
 
 // FromEnv reads configuration from environment variables.
 func FromEnv() (Config, error) {
 	c := Config{
 		HTTPAddr:                   getenv("HTTP_ADDR", "127.0.0.1:8080"),
+		AdminAddr:                  getenv("ADMIN_ADDR", "127.0.0.1:8081"),
 		DatabaseURL:                os.Getenv("DATABASE_URL"),
 		Network:                    x402.ParseNetwork(getenv("NETWORK", string(PolygonAmoy))),
 		RPCURL:                     getenv("RPC_URL", os.Getenv("AMOY_RPC")),
@@ -122,6 +131,14 @@ func FromEnv() (Config, error) {
 	}
 	if c.EgressPorts, err = getports("EGRESS_PORTS", "443"); err != nil {
 		return Config{}, err
+	}
+	if c.MandateTTL, err = getduration("MANDATE_TTL", time.Hour); err != nil {
+		return Config{}, err
+	}
+	if same, err := SameListener(c.AdminAddr, c.HTTPAddr); err != nil {
+		return Config{}, fmt.Errorf("config: ADMIN_ADDR / HTTP_ADDR: %w", err)
+	} else if same {
+		return Config{}, errors.New("config: ADMIN_ADDR must not share a port with HTTP_ADDR (the admin API needs its own listener)")
 	}
 	if v := os.Getenv("FINALITY_DEPTH"); v != "" {
 		if c.FinalityDepth, err = strconv.ParseUint(v, 10, 64); err != nil {
@@ -224,3 +241,60 @@ func getenv(key, def string) string {
 
 // Network converts a string to a CAIP-2 network identifier.
 func Network(s string) x402.Network { return x402.ParseNetwork(s) }
+
+// SameListener reports whether two listen addresses ("host:port") could
+// accept the same connections: the same port, and the same host or a
+// wildcard host on either side ("", 0.0.0.0, ::). Some systems let a
+// wildcard and a specific address bind the same port side by side, so
+// comparing the strings is not enough (":8080" and "127.0.0.1:8080").
+func SameListener(a, b string) (bool, error) {
+	ha, pa, err := splitListen(a)
+	if err != nil {
+		return false, err
+	}
+	hb, pb, err := splitListen(b)
+	if err != nil {
+		return false, err
+	}
+	if pa != pb {
+		return false, nil
+	}
+	return ha == hb || wildcard(ha) || wildcard(hb), nil
+}
+
+// IsLoopback reports whether a listen address binds only to loopback.
+func IsLoopback(addr string) bool {
+	h, _, err := splitListen(addr)
+	if err != nil {
+		return false
+	}
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func splitListen(addr string) (host string, port int, err error) {
+	h, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", 0, err
+	}
+	n, err := net.LookupPort("tcp", p)
+	if err != nil {
+		return "", 0, err
+	}
+	h = strings.ToLower(h)
+	if ip := net.ParseIP(h); ip != nil {
+		h = ip.String()
+	}
+	return h, n, nil
+}
+
+func wildcard(h string) bool {
+	if h == "" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsUnspecified()
+}
