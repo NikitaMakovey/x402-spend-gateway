@@ -416,7 +416,7 @@ x402-spend-gateway/
 | Custodial off-chain gateway идёт против onchain-модели OMS | Среднее | ADR-0002/0004, позиционирование как слой учёта и сверки, session keys в стретче |
 | SDK выходит примерно раз в неделю, версии в источниках расходятся (2.13/2.28/2.33) | Среднее | Закрепить через `go list -m -versions`, обновляться осознанно |
 | Нестабильность Amoy (RPC, faucet, facilitator) | Среднее | CI на чистом anvil, Amoy только в nightly и демо |
-| Задеплоен ли `x402BatchSettlement` на Amoy | Среднее для R2 | `eth_getCode` в И0. Если нет, деплой через CREATE2 с проверкой адреса |
+| ~~Задеплоен ли `x402BatchSettlement` на Amoy~~ | Снят | Проверено 2026-12-08: `eth_getCode` на Amoy возвращает код |
 | Ревью upstream-PR не зависит от нас, есть AI-политика фонда | Низкое | Draft-first, AI disclosure, в CV ссылка на PR, а не «смержено» |
 | Бюджет 15–20 ч/нед и праздники | Высокое | Итерации ×2, порог показа после И3+И5 |
 | Не проверено | — | Npm-имя Agent CLI, детали OMS (первоисточник), живы ли `upto`/`batch-settlement` у Polygon facilitator (сейчас `/supported` показывает только `exact`), POL faucet, EIP-3009 на mainnet USDC (выведено, не проверено), флаг anvil `--slots-in-an-epoch`, версии alloy 2.x и x402-rs |
