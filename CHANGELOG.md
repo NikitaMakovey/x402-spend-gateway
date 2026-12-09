@@ -5,6 +5,43 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [v0.0.8] - 2026-12-09 — I7: Observability, load tests, threat model
+
+I7: observability, load tests and the final threat-model pass.
+
+### Added
+- OpenTelemetry tracing (`internal/telemetry`).
+  - Off by default. The standard `OTEL_*` variables turn on OTLP export (http/protobuf or grpc).
+  - otelhttp on the agent and admin listeners and on the egress client; otelpgx on the pgx pool (statement text only).
+  - Spans for reserve, budget lock, policy evaluation, ledger hold, signing, send, record submission and the channel lease, and root spans for the indexer, finality, recovery and recon jobs.
+  - Every span is redacted before export. `url.full` keeps only scheme, host and path, and `url.query`/`url.fragment` become `REDACTED`. In every other attribute, event, status description and span name, each URL loses its userinfo and everything from its first `?` or `#` to its end, whatever characters the query contains (quotes and angle brackets included). No headers are recorded.
+  - Sellers receive no trace context. An agent's `traceparent` only links to the gateway's trace and cannot join it.
+- Prometheus `GET /metrics` on the admin listener, or on its own listener with `METRICS_ADDR` (metrics only, never the admin API; it may not share a port with `HTTP_ADDR` or `ADMIN_ADDR`). Never on the agent listener. Labels come from closed sets:
+  - HTTP latency histograms (status codes net/http does not know are counted as `code="other"`);
+  - fetch outcomes, payments by scheme, policy denials by reason, finality resolutions and recon runs;
+  - intents by state, ledger postings by kind, open recon discrepancies by kind, and channel held, escrow and claimed, from the database. One background refresh at a time, at most every 10 s; a scrape waits at most 2 s for it and is otherwise served the previous result;
+  - indexer metrics: finalized block, head age and time since the head last changed, cursor lag, and the halted, stalled and behind flags;
+  - `spendgate_batch_settlement_state` (the startup contract code check) and `spendgate_batch_corrective_failures_total` (a corrective 402 that would pay twice), so every `ALERT` log line has a metric.
+- `deploy/observability` and `make obs-up` / `make obs-down`: an OTel collector, Jaeger, Prometheus and Grafana with the provisioned `spendgate` dashboard. All images are pinned by digest and bound to loopback. Alert rules cover every `ALERT` plus a gateway that is down and an indexer that never read a finalized head. `make obs-check` validates them and runs their promtool unit tests.
+- Load tests (mock facilitator, no chain):
+  - `internal/mockfacilitator`: an SDK facilitator with an in-memory EVM signer. It performs real EIP-712 recovery, refuses replays and keeps no chain.
+  - `loadtest/loadenv`: the gateway, the demo seller and the mock facilitator in one process. `-history N` gives every wallet N earlier deposits.
+  - `loadtest/k6/fetch.js`: the `many` (each VU pinned to its own agent) and `one` scenarios, closed loop.
+  - `loadtest/ledgerbench`: postings/s and payments/s in the `cycle` and `fund` modes; `-prefill N` for wallets with history.
+  - `make load`: a fresh gateway per run, an unmeasured warm-up, a VU sweep (`LOAD_VUS="8 16 32 64"`), the CPU time of the gateway process and the Postgres container, and `xact_commit` per paid request. `make bench-ledger`: fresh wallets, then one wallet with 0 to 300 000 earlier deposits. Postgres runs in docker on port 55440 (`LOAD_PG_PORT`), in a compose project named after the port. On Linux the k6 container uses the host network. Numbers are in the README.
+- Threat model: a final I7 review that maps each threat class to its rows, and new rows for hostile batch-settlement terms, gateway signer key compromise, secrets in traces and metrics, trace propagation, `/metrics` exposure, scrape load on the database and the load-test harness.
+- Tests:
+  - `TestCheckPayloadMatchesReservations`: each field of a channel payload is tampered with in turn, and each change is refused with `ErrMismatch`;
+  - `TestDepositStrategyIgnoresSellerMinDeposit`: the SDK deposit hook with a 10^30 `minDeposit`;
+  - `test/docs` `TestThreatModelReferencesExist`: every test the threat model cites must exist in the package the row names (a cited subtest inside the cited test), every row cites a test or an ADR, and uncovered parts must be listed gaps;
+  - `TestListenersServeMetricsOnAdminOnly` (the listeners `serve` starts), `TestMetricsAddr`, `TestGatewayObservability`, the `internal/telemetry` tests (redaction with hostile queries, scrape behaviour with a slow database) and `TestPaysOnceWithoutAChain`.
+
+### Changed
+- Egress transport: `MaxIdleConnsPerHost` is 32 (was Go's default, 2), so concurrent payments to one seller reuse connections.
+- `store.Open` installs the otelpgx tracer. `indexer.Status` gains `HeadTime`.
+- `testchain.FacilitatorHandler` delegates to `mockfacilitator.Handler`.
+- `TestChannelAccountingModel`: the generator's deposit upper bound covers hostile refunds (an intermittent generator failure). rapid failure files (`testdata/rapid`) are no longer committed.
+
 ## [v0.0.7] - 2026-12-09 — R1 + R2: batch-settlement channels
 
 Gateway side of R2: `batch-settlement` channel payments with escrow accounting, plus the cross-repo e2e against the Rust hub ([x402-batch-settlement-rs v0.0.2](https://github.com/NikitaMakovey/x402-batch-settlement-rs/releases/tag/v0.0.2)). 1000 vouchers → 1 claim tx.
@@ -404,7 +441,8 @@ Code scope of I1 is complete. The upstream draft PR (onchain check of default-as
 ### Verified
 - `x402BatchSettlement` is deployed on Polygon Amoy at `0x4020074e9dF2ce1deE5A9C1b5c3f541D02a10003` (`eth_getCode` non-empty, 2026-12-08).
 
-[Unreleased]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.7...HEAD
+[Unreleased]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.8...HEAD
+[v0.0.8]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.7...v0.0.8
 [v0.0.7]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.6...v0.0.7
 [v0.0.6]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.5...v0.0.6
 [v0.0.5]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.4...v0.0.5

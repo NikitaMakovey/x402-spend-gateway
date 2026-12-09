@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"math/big"
 
+	"github.com/exaring/otelpgx"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -59,9 +60,17 @@ func InTx(ctx context.Context, db TxBeginner, fn func(pgx.Tx) error) error {
 	return pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
 }
 
-// Open connects a pool and pings the server.
+// Open connects a pool and pings the server. Queries are traced with
+// otelpgx under the caller's span (SQL text only, never the parameters:
+// key hashes, signatures and amounts stay out of traces); without a
+// recording parent span, or with tracing off, nothing is recorded.
 func Open(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, dsn)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: parse database URL: %w", err)
+	}
+	cfg.ConnConfig.Tracer = otelpgx.NewTracer()
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("store: open pool: %w", err)
 	}

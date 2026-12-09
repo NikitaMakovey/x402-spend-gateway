@@ -66,6 +66,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/x402-foundation/x402/go/v2/types"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/agents"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/budgets"
@@ -80,6 +81,7 @@ import (
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/requirements"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/signer"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 // HTTP headers.
@@ -298,6 +300,10 @@ var hopByHop = []string{
 }
 
 func (s *Server) fetch(w http.ResponseWriter, r *http.Request) {
+	writeResponse := func(w http.ResponseWriter, resp idempotency.Response, replayed bool) {
+		telemetry.FetchOutcomes.WithLabelValues(outcome(resp, replayed)).Inc()
+		writeResponse(w, resp, replayed)
+	}
 	agent, _ := r.Context().Value(agentKey{}).(agents.Agent)
 	var fr FetchRequest
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, s.cfg.MaxRequestBytes))
@@ -348,6 +354,20 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request) {
 		resp = x.firstAttempt()
 	}
 	writeResponse(w, resp, false)
+}
+
+// outcome is the spendgate_fetch_outcomes_total label of an answer: the
+// gateway's error code (a closed set: sellers' Spendgate-* headers are
+// stripped), "replayed", or "ok" for a seller answer passed through.
+func outcome(resp idempotency.Response, replayed bool) string {
+	switch code := errorCode(resp); {
+	case replayed:
+		return "replayed"
+	case code != "":
+		return code
+	default:
+		return "ok"
+	}
 }
 
 // apiKeyPattern matches an agent API key (agents.APIKeyPrefix) or an admin
@@ -466,9 +486,10 @@ func (x *exchange) payFor(out *egress.Response, resume uuid.UUID) idempotency.Re
 
 	u, _ := x.s.cfg.Egress.CheckURL(x.req.URL) // validated before
 	var res payments.Reservation
-	err = store.InTx(x.ctx, x.s.cfg.DB, func(tx pgx.Tx) error {
+	ctx, span := telemetry.Start(x.ctx, "gateway.reserve", attribute.Bool("spendgate.resume", resume != uuid.Nil))
+	err = store.InTx(ctx, x.s.cfg.DB, func(tx pgx.Tx) error {
 		var err error
-		res, err = payments.Reserve(x.ctx, tx, payments.ReserveRequest{
+		res, err = payments.Reserve(ctx, tx, payments.ReserveRequest{
 			AgentID:     x.agent.ID,
 			Wallet:      x.agent.Wallet,
 			URL:         u,
@@ -486,15 +507,24 @@ func (x *exchange) payFor(out *egress.Response, resume uuid.UUID) idempotency.Re
 			return err
 		}
 		if res.Intent.ID != x.lock.IntentID {
-			return x.lock.SetIntent(x.ctx, tx, res.Intent.ID)
+			return x.lock.SetIntent(ctx, tx, res.Intent.ID)
 		}
 		return nil
 	})
 	var denied *payments.DeniedError
+	if errors.As(err, &denied) {
+		span.SetAttributes(attribute.String("spendgate.denied", string(denied.Reason)))
+		span.End() // a decision, not a failure: the span status stays unset
+	} else {
+		span.SetAttributes(attribute.String("spendgate.intent_id", res.Intent.ID.String()),
+			attribute.String("spendgate.outcome", string(res.Outcome)))
+		telemetry.End(span, err)
+	}
 	switch {
-	case errors.As(err, &denied):
+	case denied != nil:
 		// Nothing was written; the key is released so the agent may retry
 		// once the budget or the policy allows it.
+		telemetry.PolicyDenials.WithLabelValues(string(denied.Reason)).Inc()
 		x.s.cfg.Log.Info("payment denied by policy", "agent", x.agent.ID, "reason", denied.Reason)
 		return x.release(errorResponse(http.StatusForbidden, CodePolicyDenied, denied.Detail,
 			map[string]any{"reason": denied.Reason}))
@@ -652,8 +682,9 @@ func (x *exchange) pay(intentID uuid.UUID) idempotency.Response {
 			x.s.cfg.Log.Info("seller reports settlement", "intent", intentID, "seller_reported_tx", h)
 		}
 	}
-	err = store.InTx(x.ctx, x.s.cfg.DB, func(tx pgx.Tx) error {
-		err := intents.Transition(x.ctx, tx, intentID, intents.StateAuthorized, intents.StateSubmitted)
+	ctx, span := telemetry.Start(x.ctx, "gateway.record_submission", attribute.String("spendgate.intent_id", intentID.String()))
+	err = store.InTx(ctx, x.s.cfg.DB, func(tx pgx.Tx) error {
+		err := intents.Transition(ctx, tx, intentID, intents.StateAuthorized, intents.StateSubmitted)
 		var conflict *intents.StateConflictError
 		if errors.As(err, &conflict) { // a resumed intent is already submitted, or the poller resolved it
 			err = nil
@@ -662,10 +693,12 @@ func (x *exchange) pay(intentID uuid.UUID) idempotency.Response {
 			return err
 		}
 		if sendErr != nil {
-			return x.lock.Release(x.ctx, tx) // the retry resends the same payment
+			return x.lock.Release(ctx, tx) // the retry resends the same payment
 		}
-		return x.lock.Complete(x.ctx, tx, resp)
+		return x.lock.Complete(ctx, tx, resp)
 	})
+	telemetry.End(span, err)
+	countPayment("exact", sendErr)
 	if err != nil {
 		x.s.cfg.Log.Error("record submission", "intent", intentID, "err", err)
 		// Lock left as is: it goes stale and the retry resumes this intent.
@@ -673,6 +706,15 @@ func (x *exchange) pay(intentID uuid.UUID) idempotency.Response {
 	}
 	x.s.cfg.Log.Info("payment submitted", "agent", x.agent.ID, "intent", intentID, "seller_status", resp.Status)
 	return resp
+}
+
+// countPayment counts a signed payment that was sent (or attempted).
+func countPayment(scheme string, sendErr error) {
+	result := "submitted"
+	if sendErr != nil {
+		result = "not_delivered"
+	}
+	telemetry.Payments.WithLabelValues(scheme, result).Inc()
 }
 
 // paymentHeader encodes the x402 v2 PaymentPayload: the authorization and
@@ -718,8 +760,15 @@ func matchesIntent(acc types.PaymentRequirements, signed signer.Signed) error {
 }
 
 // send performs the agent's request, with PAYMENT-SIGNATURE if given.
-func (x *exchange) send(paymentSignature string) (*egress.Response, error) {
-	req, err := x.s.cfg.Egress.NewRequest(x.ctx, x.req.Method, x.req.URL, []byte(x.req.Body))
+func (x *exchange) send(paymentSignature string) (out *egress.Response, err error) {
+	ctx, span := telemetry.Start(x.ctx, "gateway.send", attribute.Bool("spendgate.paid", paymentSignature != ""))
+	defer func() {
+		if out != nil {
+			span.SetAttributes(attribute.Int("http.response.status_code", out.Status))
+		}
+		telemetry.End(span, err)
+	}()
+	req, err := x.s.cfg.Egress.NewRequest(ctx, x.req.Method, x.req.URL, []byte(x.req.Body))
 	if err != nil {
 		return nil, err
 	}

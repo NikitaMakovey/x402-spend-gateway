@@ -38,6 +38,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 // Defaults for Options.
@@ -105,6 +107,8 @@ type Options struct {
 type Client struct {
 	opts Options
 	http *http.Client
+	// base is the guarded transport under the tracing and test wrappers.
+	base *http.Transport
 	// local are the addresses of this host's interfaces, blocked on top of
 	// IsBlocked (a public address of the gateway host may expose services
 	// bound to 0.0.0.0, such as the database or the admin API).
@@ -142,7 +146,7 @@ func New(opts Options) *Client {
 		Timeout: opts.DialTimeout,
 		Control: c.control,
 	}
-	var rt http.RoundTripper = &http.Transport{
+	c.base = &http.Transport{
 		Proxy:                  nil, // never HTTP(S)_PROXY: the check must see the real peer
 		DialContext:            dialer.DialContext,
 		ForceAttemptHTTP2:      true,
@@ -150,11 +154,18 @@ func New(opts Options) *Client {
 		ResponseHeaderTimeout:  opts.ResponseHeaderTimeout,
 		MaxResponseHeaderBytes: opts.MaxResponseHeaderBytes,
 		MaxIdleConns:           100,
-		IdleConnTimeout:        90 * time.Second,
+		// The default (2) reopens a TLS connection for almost every
+		// concurrent request to one busy seller.
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
 	}
+	var rt http.RoundTripper = c.base
 	if opts.Transport != nil {
 		rt = opts.Transport(rt)
 	}
+	// Outermost: a client span per request (no trace headers to sellers,
+	// no request or response headers recorded, url.full without query).
+	rt = telemetry.Transport(rt)
 	c.http = &http.Client{
 		Transport: rt,
 		Timeout:   opts.Timeout,

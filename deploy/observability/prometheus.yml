@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+rule_files: [/etc/prometheus/alerts.yml]
+scrape_configs:
+  # The gateway's admin listener (never the agent listener, which has no
+  # /metrics). Loopback-bound listeners on the host are reachable through
+  # host.docker.internal with Docker Desktop. On Linux, set METRICS_ADDR to
+  # an address the docker bridge reaches (e.g. 172.17.0.1:9464) and scrape
+  # that instead: it serves /metrics only, not the admin API.
+  - job_name: spendgate
+    static_configs:
+      - targets: ["host.docker.internal:8081"]
+        labels: {instance_role: serve}
+      - targets: ["host.docker.internal:18081"]
+        labels: {instance_role: loadenv}

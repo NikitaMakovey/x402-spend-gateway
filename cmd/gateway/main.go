@@ -13,7 +13,10 @@
 //	spendgate recon resolve -id N      mark a discrepancy resolved
 //
 // The agent API (HTTP_ADDR) and the admin API (ADMIN_ADDR, used by
-// cmd/spendctl) are separate listeners.
+// cmd/spendctl) are separate listeners. Prometheus metrics are served at
+// GET /metrics on the admin listener, or on a listener of their own when
+// METRICS_ADDR is set, never on the agent listener; traces are exported
+// over OTLP when the standard OTEL_* variables configure an endpoint.
 //
 // Configuration comes from the environment (see .env.example and
 // internal/config).
@@ -31,6 +34,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -42,6 +46,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/x402-foundation/x402/go/v2/mechanisms/evm"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/admin"
@@ -52,11 +57,13 @@ import (
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/finality"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/gateway"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/idempotency"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/indexer"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/recovery"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/requirements"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/signer"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 func main() {
@@ -149,6 +156,20 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	if cfg.RPCURL == "" {
 		return errors.New("RPC_URL is required")
 	}
+	shutdownTracing, tracing, err := telemetry.SetupTracing(ctx, "spendgate", buildVersion())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownTracing(sctx); err != nil {
+			log.Warn("tracing shutdown", "err", err)
+		}
+	}()
+	if tracing {
+		log.Info("tracing: exporting spans over OTLP (OTEL_* environment)")
+	}
 	pool, err := openDB(ctx, cfg)
 	if err != nil {
 		return err
@@ -206,6 +227,7 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		return err
 	}
 
+	metrics := []prometheus.Collector{&telemetry.DBCollector{DB: pool, Log: log}}
 	head := headSource(cfg, eth, log)
 	// Deposits always: deposit authorizations signed while batch settlement
 	// was on keep expiring after it is turned off (or its code check
@@ -228,6 +250,7 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		// disagrees).
 		poller.Head = idx
 		poller.Halted = idx.Halted
+		metrics = append(metrics, &telemetry.ChainCollector{Network: string(cfg.Network), Status: chainStatus(idx)})
 		go func() {
 			if err := idx.Run(ctx); err != nil && ctx.Err() == nil {
 				log.Error("ALERT indexer stopped; settlement is paused until it is investigated and restarted", "err", err)
@@ -239,10 +262,11 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	go func() { _ = poller.Run(ctx) }()
 	go func() { _ = rec.Run(ctx) }()
 
-	// Two listeners: the agent API and the admin API never share a port, so
-	// an agent key cannot even reach an admin route (I9). Both are plain HTTP
-	// on loopback by default; terminate TLS in front to expose them.
-	servers := []*http.Server{newServer(cfg.HTTPAddr, gw.Handler()), newServer(cfg.AdminAddr, adm.Handler())}
+	reg, err := telemetry.NewRegistry(metrics...)
+	if err != nil {
+		return err
+	}
+	servers := listeners(cfg, gw.Handler(), adm.Handler(), reg)
 	errc := make(chan error, len(servers))
 	for _, srv := range servers {
 		go func() { errc <- srv.ListenAndServe() }()
@@ -251,7 +275,12 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		log.Warn("ADMIN_ADDR is not a loopback address: the admin API is plain HTTP; put a TLS-terminating proxy in front and restrict who can reach it",
 			"admin_addr", cfg.AdminAddr)
 	}
-	log.Info("listening", "agent_addr", cfg.HTTPAddr, "admin_addr", cfg.AdminAddr, "network", cfg.Network, "wallet", key.Address())
+	if cfg.MetricsAddr != "" && !config.IsLoopback(cfg.MetricsAddr) {
+		log.Warn("METRICS_ADDR is not a loopback address: /metrics is unauthenticated; restrict who can reach it",
+			"metrics_addr", cfg.MetricsAddr)
+	}
+	log.Info("listening", "agent_addr", cfg.HTTPAddr, "admin_addr", cfg.AdminAddr, "metrics_addr", cfg.MetricsAddr,
+		"network", cfg.Network, "wallet", key.Address())
 	var serveErr error
 	select {
 	case serveErr = <-errc:
@@ -268,6 +297,46 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		}
 	}
 	return serveErr
+}
+
+// chainStatus adapts the indexer's health for the metrics collector.
+func chainStatus(idx *indexer.Indexer) func() telemetry.ChainStatus {
+	return func() telemetry.ChainStatus {
+		st := idx.Status()
+		return telemetry.ChainStatus{
+			FinalizedNumber: st.HeadNumber, FinalizedTime: st.HeadTime, LastAdvance: st.LastAdvance,
+			Cursor: st.Cursor, CursorLag: st.Lag, Halted: st.Halted != nil, Stalled: st.Stalled, Behind: st.Behind,
+		}
+	}
+}
+
+// buildVersion is the main module's version (a tag when built from one,
+// "(devel)" otherwise), for the service.version resource attribute.
+func buildVersion() string {
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" {
+		return bi.Main.Version
+	}
+	return "(devel)"
+}
+
+// listeners builds the gateway's HTTP servers. Two listeners at least: the
+// agent API and the admin API never share a port, so an agent key cannot
+// even reach an admin route (I9). Both are plain HTTP on loopback by
+// default; terminate TLS in front to expose them. Prometheus metrics are
+// served on the admin listener, or on METRICS_ADDR alone when it is set;
+// never on the agent listener.
+func listeners(cfg config.Config, agentAPI, adminAPI http.Handler, reg *prometheus.Registry) []*http.Server {
+	if cfg.MetricsAddr == "" {
+		return []*http.Server{
+			newServer(cfg.HTTPAddr, telemetry.AgentHandler(agentAPI)),
+			newServer(cfg.AdminAddr, telemetry.AdminHandler(adminAPI, reg)),
+		}
+	}
+	return []*http.Server{
+		newServer(cfg.HTTPAddr, telemetry.AgentHandler(agentAPI)),
+		newServer(cfg.AdminAddr, telemetry.AdminHandler(adminAPI, nil)),
+		newServer(cfg.MetricsAddr, telemetry.MetricsHandler(reg)),
+	}
 }
 
 func newServer(addr string, h http.Handler) *http.Server {

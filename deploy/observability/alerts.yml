@@ -1,0 +1,61 @@
+# Alert rules for the gateway (shown in Prometheus; no Alertmanager in this
+# local stack). Every ALERT log line of the gateway has a metric and a rule
+# here: indexer halted (finalized hash mismatch or RPC quorum), finality
+# stalled, indexer behind, batch-settlement contract code unreadable or not
+# the pinned build, a corrective 402 that would pay twice; plus recon
+# discrepancies, a gateway that is down, an indexer that never read a
+# finalized head, and failing metrics queries.
+groups:
+  - name: spendgate
+    rules:
+      - alert: SpendgateDown
+        # Only the `serve` target: the load-test gateway runs on demand.
+        expr: up{job="spendgate", instance_role="serve"} == 0
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "The gateway's admin listener ({{ $labels.instance }}) cannot be scraped: the gateway is down, or none of its health metrics are visible"
+      - alert: SpendgateNoFinalizedHead
+        # The indexer exports its flags from the start, but the stall watch
+        # needs a first finalized head: an RPC down since startup would
+        # otherwise leave every flag at 0.
+        expr: spendgate_indexer_halted unless on (instance, network) spendgate_chain_finalized_block
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "The indexer on {{ $labels.network }} has not read a finalized head since startup (RPC unreachable?); nothing settles or voids"
+      - alert: SpendgateIndexerHalted
+        expr: spendgate_indexer_halted == 1
+        labels: {severity: page}
+        annotations:
+          summary: "Indexer halted on {{ $labels.network }}: finalized hash mismatch or RPC quorum disagreement; settlement is paused until investigated and restarted"
+      - alert: SpendgateFinalityStalled
+        expr: spendgate_indexer_finality_stalled == 1
+        labels: {severity: page}
+        annotations:
+          summary: "Finalized head on {{ $labels.network }} has not advanced for INDEXER_STALL_AFTER; holds stay held, nothing posts or voids"
+      - alert: SpendgateIndexerBehind
+        expr: spendgate_indexer_behind == 1
+        labels: {severity: ticket}
+        annotations:
+          summary: "Indexer cursor on {{ $labels.network }} is not advancing below the finalized head"
+      - alert: SpendgateReconDiscrepancies
+        expr: sum by (kind) (spendgate_recon_open_discrepancies) > 0
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $value }} unresolved reconciliation discrepancies of kind {{ $labels.kind }}"
+      - alert: SpendgateMetricsDBErrors
+        expr: increase(spendgate_metrics_db_errors_total[10m]) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: "The metrics collector cannot query the database"
+      - alert: SpendgateBatchContractCheckFailed
+        expr: spendgate_batch_settlement_state{state=~"code_mismatch|code_unreadable"} == 1
+        labels: {severity: page}
+        annotations:
+          summary: "Batch-settlement channel payments are disabled: the contract code is {{ $labels.state }} (not the pinned build, or eth_getCode failed at startup)"
+      - alert: SpendgateCorrectiveOvercharge
+        expr: increase(spendgate_batch_corrective_failures_total{reason="overcharge"}[15m]) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: "A batch-settlement seller's corrective 402 reported the voucher it was just sent as already charged (would pay a request twice); refused"

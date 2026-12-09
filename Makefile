@@ -1,4 +1,5 @@
-.PHONY: up down test db-test migrate lint build run contracts contracts-batch e2e e2e-batch e2e-batch-up e2e-batch-down
+.PHONY: up down test db-test migrate lint build run contracts contracts-batch e2e e2e-batch e2e-batch-up e2e-batch-down \
+	load bench-ledger load-down obs-up obs-down obs-check
 
 up:
 	docker compose up -d --wait
@@ -67,6 +68,37 @@ e2e-batch: e2e-batch-up
 	if [ $$status -ne 0 ]; then $(E2E_BATCH_COMPOSE) logs --no-color; fi; \
 	if [ -z "$(E2E_BATCH_KEEP)" ]; then $(E2E_BATCH_COMPOSE) down -v; fi; \
 	exit $$status
+
+# Load tests (I7): k6 against the gateway's POST /v1/fetch, with the demo
+# seller and a mock facilitator (no chain) in loadtest/loadenv, Postgres in
+# docker (LOAD_PG_PORT, default 55440; the compose project is named after
+# it). Two scenarios: many agents, one agent, closed loop with LOAD_VUS
+# virtual users (a list sweeps). ~4 min. Results in loadtest/out/load.txt.
+# See loadtest/run.sh for LOAD_VUS, LOAD_DURATION, LOAD_AGENTS, LOAD_POOL,
+# LOAD_SCENARIOS, LOAD_HISTORY, K6_NATIVE.
+load:
+	loadtest/run.sh load
+# Ledger write throughput (postings/s) through the ledger API and triggers
+# (BENCH_WORKERS, BENCH_WALLETS, BENCH_DURATION, BENCH_PREFILL).
+bench-ledger:
+	loadtest/run.sh ledger
+load-down:
+	docker compose -p spendgate-load-$(or $(LOAD_PG_PORT),55440) -f loadtest/compose.yaml down -v
+# Observability stack: OTel collector (OTLP :4317/:4318) -> Jaeger (:16686),
+# Prometheus (:9090) scraping the gateway's admin /metrics on the host
+# (127.0.0.1:8081 for serve, :18081 for loadenv; see prometheus.yml),
+# Grafana (:3000, dashboard "spendgate") provisioned with both.
+obs-up:
+	docker compose -f deploy/observability/compose.yaml up -d --wait
+	@echo "Grafana http://127.0.0.1:3000 (dashboard spendgate) · Prometheus http://127.0.0.1:9090 · Jaeger http://127.0.0.1:16686"
+	@echo "gateway: export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 OTEL_SERVICE_NAME=spendgate"
+obs-down:
+	docker compose -f deploy/observability/compose.yaml down -v
+# Alert rules: syntax and the promtool unit tests in alerts_test.yml.
+PROMETHEUS_IMAGE := prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+obs-check:
+	docker run --rm --entrypoint promtool -v "$(CURDIR)/deploy/observability:/r:ro" -w /r $(PROMETHEUS_IMAGE) check rules alerts.yml
+	docker run --rm --entrypoint promtool -v "$(CURDIR)/deploy/observability:/r:ro" -w /r $(PROMETHEUS_IMAGE) test rules alerts_test.yml
 
 # golangci-lint must be built with go >= go.mod's version; pinned to match CI.
 GOLANGCI_LINT_VERSION := v2.15.0

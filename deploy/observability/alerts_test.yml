@@ -1,0 +1,47 @@
+# promtool unit tests for alerts.yml (make obs-check).
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="spendgate",instance="h:8081",instance_role="serve"}'
+        values: '0x10'
+      - series: 'up{job="spendgate",instance="h:18081",instance_role="loadenv"}'
+        values: '0x10'
+      - series: 'spendgate_indexer_halted{job="spendgate",instance="h:8081",network="eip155:80002"}'
+        values: '0x10'
+      - series: 'spendgate_batch_settlement_state{job="spendgate",instance="h:8081",state="code_mismatch"}'
+        values: '1x10'
+      - series: 'spendgate_batch_corrective_failures_total{job="spendgate",instance="h:8081",reason="overcharge"}'
+        values: '0 0 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: SpendgateDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: spendgate, instance: "h:8081", instance_role: serve}
+            exp_annotations: {summary: "The gateway's admin listener (h:8081) cannot be scraped: the gateway is down, or none of its health metrics are visible"}
+      - eval_time: 6m
+        alertname: SpendgateNoFinalizedHead
+        exp_alerts:
+          - exp_labels: {severity: page, job: spendgate, instance: "h:8081", network: "eip155:80002"}
+            exp_annotations: {summary: "The indexer on eip155:80002 has not read a finalized head since startup (RPC unreachable?); nothing settles or voids"}
+      - eval_time: 3m
+        alertname: SpendgateBatchContractCheckFailed
+        exp_alerts:
+          - exp_labels: {severity: page, job: spendgate, instance: "h:8081", state: code_mismatch}
+            exp_annotations: {summary: "Batch-settlement channel payments are disabled: the contract code is code_mismatch (not the pinned build, or eth_getCode failed at startup)"}
+      - eval_time: 4m
+        alertname: SpendgateCorrectiveOvercharge
+        exp_alerts:
+          - exp_labels: {severity: ticket, job: spendgate, instance: "h:8081", reason: overcharge}
+            exp_annotations: {summary: "A batch-settlement seller's corrective 402 reported the voucher it was just sent as already charged (would pay a request twice); refused"}
+  - interval: 1m
+    input_series:
+      - series: 'spendgate_indexer_halted{instance="h:8081",network="n"}'
+        values: '0x10'
+      - series: 'spendgate_chain_finalized_block{instance="h:8081",network="n"}'
+        values: '5x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SpendgateNoFinalizedHead
+        exp_alerts: []

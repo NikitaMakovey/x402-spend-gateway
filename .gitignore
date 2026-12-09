@@ -15,3 +15,7 @@ finality*.csv
 *.key
 keystore*.json
 *.password
+# load test output (loadtest/run.sh)
+/loadtest/out/
+# rapid failure files (property tests write them on failure; replay with -rapid.failfile)
+testdata/rapid/

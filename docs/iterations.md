@@ -514,6 +514,45 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
   - отдельная цифра пропускной способности ledger (проводок в секунду);
   - финальная вычитка threat model: replay, double-spend, компрометация ключа агента или gateway, злонамеренный продавец (окно, домен, payTo), SSRF, остановка финальности, off-chain против onchain, `withdrawDelay` у каналов.
 - **DoD.** Обе цифры в README с описанием железа, командой воспроизведения и пометкой «mock facilitator». Каждая угроза ссылается на тест или ADR.
+- **Статус (2026-12-09).**
+  - [x] OTel-трассировка (`internal/telemetry`). По умолчанию выключена, включается стандартными `OTEL_*` (OTLP по http/protobuf или grpc).
+    - otelhttp стоит на agent- и admin-слушателях и на egress-клиенте, otelpgx — на пуле.
+    - Спаны: reserve, budgets.lock, policy.evaluate, ledger.hold, sign, send, record_submission, lease канала (дочерний спан запроса), корневые спаны тиков indexer, finality и recovery и recon.run.
+    - Перед экспортом каждый спан проходит редактор. `url.full` сводится к scheme, host и path, `url.query` и `url.fragment` заменяются на `REDACTED`. В остальных атрибутах, событиях, статусе и имени спана у каждого URL убираются userinfo и всё от первого `?` или `#` до конца URL, какие бы символы ни были в query (кавычки и угловые скобки тоже). Заголовки не пишутся.
+    - Продавцам контекст трассировки не уходит. `traceparent` агента даёт только link, присоединиться к трассе нельзя.
+    - Тесты: `TestEgressSpanRedactedAndNotPropagated`, `TestEgressSpanRedactsHostileQueries`, `TestRedactText`, `TestHandlerSpansAndMetrics`, e2e `TestGatewayObservability` (имена, статусы, атрибуты, события и links; ключ и его хеш, сырая подпись).
+  - [x] Prometheus `/metrics` на admin-слушателе или, если задан `METRICS_ADDR`, на отдельном слушателе только с метриками. На agent-слушателе 404. Проводка слушателей `serve` — одна функция с тестом `TestListenersServeMetricsOnAdminOnly`. Метрики:
+    - intents по состоянию, отказы политики по причине, платежи по схеме, проводки ledger по виду;
+    - отставание finalized-головы (возраст и время без продвижения), отставание курсора, флаги halted, stalled и behind;
+    - расхождения recon по виду, held, escrow и claimed каналов;
+    - состояние batch-settlement после проверки кода контракта и отказы corrective 402: у каждой строки `ALERT` теперь есть метрика;
+    - гистограммы HTTP-латентности; неизвестные net/http коды статуса идут как `code="other"`.
+
+    Все метки из закрытых наборов в коде: ни агента, ни origin, ни адреса. Метрики из БД обновляются одним фоновым запуском не чаще раза в 10 с. Scrape ждёт его не больше 2 с, иначе отдаёт прошлый результат.
+  - [x] `deploy/observability`, `make obs-up`: OTel collector → Jaeger, Prometheus с правилами алертов, Grafana с источниками данных и дашбордом `spendgate`. Образы по digest. Правила покрывают каждый `ALERT`, а также недоступный gateway и indexer, который ни разу не прочитал finalized-голову. `make obs-check` проверяет их promtool и прогоняет unit-тесты правил. Проверено вживую: трассы с ~60 спанами на платный запрос видны в Jaeger, Prometheus снимает метрики, дашборд загружается.
+  - [x] Нагрузка, без настоящей цепочки:
+    - `internal/mockfacilitator`: SDK facilitator с signer в памяти, настоящая проверка EIP-712, отказ на replay;
+    - `loadtest/loadenv`: gateway, demo-продавец и mock-facilitator в одном процессе; `-history N` даёт каждому кошельку N прошлых депозитов;
+    - k6 `loadtest/k6/fetch.js`, замкнутый цикл, сценарии `many` (у каждого VU свой агент) и `one`;
+    - `loadtest/ledgerbench` (проводки/с и платежи/с, `-prefill N`);
+    - `make load`: прогрев без замера, перебор числа VU, CPU процесса gateway и контейнера Postgres, `xact_commit` на запрос; compose-проект называется по порту; на Linux k6 в сети хоста. `make bench-ledger`.
+
+    Цифры в README (M1 Pro, dev-ноутбук, Postgres в VM Docker Desktop на tmpfs, mock facilitator, 0 ошибок во всех прогонах):
+    - `many`: 194 / 272 / 331 / 387 req/s при 8 / 16 / 32 / 64 VU, p50 40 / 57 / 94 / 152 мс; CPU нигде не упирается в потолок;
+    - `one`: потолок около 70–80 req/s на одного агента при любом числе VU (около 13 мс последовательной работы на платёж); при 32 VU p50 443 мс;
+    - `one` с 100 000 прошлых депозитов у кошелька: 43 req/s;
+    - ledger: 977 проводок/с (488 платежей/с) в цикле intent+hold+post на 16 свежих кошельках, 782/с при 20 000 записях истории; 1848/с для одиночного депозита; на одном кошельке от 363 до 52 проводок/с при росте истории от 0 до 300 000;
+    - на платный запрос 6 транзакций Postgres, из них 4 пишущие.
+  - [x] Финальная вычитка threat model.
+    - Добавлен раздел «Final review (I7)»: класс угрозы → строки таблицы.
+    - Новые строки: враждебные условия batch-settlement (`receiverAuthorizer`, `withdrawDelay`, `minDeposit`), компрометация ключа подписанта gateway, секреты в трассах и метриках, распространение трассировки, доступность `/metrics`, нагрузка scrape на БД, нагрузочный стенд.
+    - Новые тесты: `TestCheckPayloadMatchesReservations` (каждое поле payload канала по очереди подменяется), `TestDepositStrategyIgnoresSellerMinDeposit` (хук депозита с огромным `minDeposit`) и `test/docs` `TestThreatModelReferencesExist`. Последний проверяет, что каждый тест есть в пакете, который назван в строке, а подтест — внутри названного теста; что каждая строка ссылается на тест или ADR; что непокрытые части есть в списке известных пробелов. Иначе CI падает.
+  - Ещё не сделано:
+    - hold считает баланс кошелька суммой всей его истории, поэтому долгоживущий кошелёк медленнее нового (см. цифры выше). Нужен текущий баланс на счёт под той же блокировкой; это меняет путь I2 и требует миграции, отложено;
+    - batch-settlement и путь финальности, indexer и recon под нагрузкой не измерены;
+    - Postgres работал в VM Docker Desktop на tmpfs, цифры на Linux, на голом железе и с настоящим fsync не сняты;
+    - `/metrics` без аутентификации; защищён только тем, что слушатель по умолчанию на loopback (или отдельным `METRICS_ADDR`);
+    - метрики из БД — `GROUP BY` по целым таблицам раз в 10 с, на больших таблицах нужны счётчики или сводная таблица.
 
 ### И8. Публикация (февраль, неделя 4)
 - **Состав:**

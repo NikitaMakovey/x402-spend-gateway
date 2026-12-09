@@ -32,6 +32,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/finality"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/idempotency"
@@ -39,6 +40,7 @@ import (
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/mandates"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 // Defaults for Job.
@@ -91,7 +93,16 @@ func (j *Job) Run(ctx context.Context) error {
 
 // Tick voids every stale unsigned hold and returns how many it voided, then
 // expires due mandates and deletes expired idempotency keys.
-func (j *Job) Tick(ctx context.Context) (int, error) {
+func (j *Job) Tick(ctx context.Context) (voided int, err error) {
+	ctx, span := telemetry.Start(ctx, "recovery.tick")
+	defer func() {
+		span.SetAttributes(attribute.Int("spendgate.recovery.voided", voided))
+		telemetry.End(span, err)
+	}()
+	return j.tick(ctx)
+}
+
+func (j *Job) tick(ctx context.Context) (int, error) {
 	voided, err := j.voidStale(ctx)
 	if err != nil && ctx.Err() != nil {
 		return voided, err

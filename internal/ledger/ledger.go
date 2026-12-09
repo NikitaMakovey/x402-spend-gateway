@@ -43,8 +43,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 // Asset identifies a token on a network (CAIP-2 network id, token contract).
@@ -162,7 +164,11 @@ type HoldRequest struct {
 // Hold moves Amount from wallet:{addr} to held:{agent}. It serializes
 // with other holds on the same wallet and fails with ErrInsufficientFunds if
 // the available balance is too low.
-func Hold(ctx context.Context, tx pgx.Tx, h HoldRequest) (uuid.UUID, error) {
+func Hold(ctx context.Context, tx pgx.Tx, h HoldRequest) (_ uuid.UUID, err error) {
+	// The wallet advisory lock below is where concurrent holds on one
+	// wallet queue (the span shows the wait).
+	ctx, span := telemetry.Start(ctx, "ledger.hold", attribute.String("spendgate.intent_id", h.IntentID.String()))
+	defer func() { telemetry.End(span, err) }()
 	if err := checkAmount(h.Amount); err != nil {
 		return uuid.Nil, err
 	}

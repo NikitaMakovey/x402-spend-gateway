@@ -29,6 +29,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	x402 "github.com/x402-foundation/x402/go/v2"
 	"github.com/x402-foundation/x402/go/v2/mechanisms/evm"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/agents"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/config"
@@ -36,6 +37,7 @@ import (
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/requirements"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 // Errors.
@@ -91,9 +93,11 @@ func (s *Service) Has(addr common.Address) bool {
 // SignIntent signs the authorization of an authorized intent and stores the
 // signature. If the signature already exists it is verified and returned, so
 // a retry never signs twice; a signature is returned only once committed.
-func (s *Service) SignIntent(ctx context.Context, intentID uuid.UUID) (Signed, error) {
+func (s *Service) SignIntent(ctx context.Context, intentID uuid.UUID) (_ Signed, err error) {
+	ctx, span := telemetry.Start(ctx, "signer.sign_intent", attribute.String("spendgate.intent_id", intentID.String()))
+	defer func() { telemetry.End(span, err) }()
 	var out Signed
-	err := store.InTx(ctx, s.DB, func(tx pgx.Tx) error {
+	err = store.InTx(ctx, s.DB, func(tx pgx.Tx) error {
 		in, err := intents.GetForUpdate(ctx, tx, intentID)
 		if err != nil {
 			return err

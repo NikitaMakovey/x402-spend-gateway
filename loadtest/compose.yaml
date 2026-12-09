@@ -1,0 +1,20 @@
+# Postgres for the load tests (make load, make bench-ledger). A separate
+# project and port from docker-compose.yml so a running dev database is
+# untouched: LOAD_PG_PORT (default 55440). loadtest/run.sh names the project
+# spendgate-load-<port> (docker compose -p), so two runs on different ports
+# never share or remove each other's database.
+name: spendgate-load
+services:
+  postgres:
+    image: postgres:17.12-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
+    command: ["postgres", "-c", "max_connections=300"]
+    environment:
+      POSTGRES_USER: spendgate
+      POSTGRES_PASSWORD: spendgate
+      POSTGRES_DB: spendgate
+    ports: ["127.0.0.1:${LOAD_PG_PORT:-55440}:5432"]
+    tmpfs: ["/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spendgate"]
+      interval: 2s
+      retries: 30

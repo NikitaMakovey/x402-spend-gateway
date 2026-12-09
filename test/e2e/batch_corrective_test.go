@@ -102,10 +102,16 @@ func TestBatchCorrectiveEchoIsNotPaidTwice(t *testing.T) {
 	if ch := r.onlyChannel(t); ch.SignedCeiling.Int64() != price {
 		t.Fatalf("after the deposit request: signed_ceiling %s, want %d", ch.SignedCeiling, price)
 	}
+	const overcharges = `spendgate_batch_corrective_failures_total{reason="overcharge"}`
+	before := counterValue(t, r.gwEnv, overcharges)
 	res = r.fetch(t, "m-2", r.paidRequest())
 	requireStatus(t, res, http.StatusBadGateway, gateway.CodeIntentResolved)
 	if !tricked.Load() {
 		t.Fatal("the seller never sent the corrective 402")
+	}
+	// The ALERT has a metric behind it (Prometheus rule SpendgateCorrectiveOvercharge).
+	if got := counterValue(t, r.gwEnv, overcharges); got != before+1 {
+		t.Errorf("%s went from %v to %v, want +1", overcharges, before, got)
 	}
 	ch := r.onlyChannel(t)
 	if ch.SignedCeiling.Int64() != 2*price {

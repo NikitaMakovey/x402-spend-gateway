@@ -52,7 +52,7 @@ func TestAllowlistIsolatedFromDefaults(t *testing.T) {
 func TestFromEnv(t *testing.T) {
 	for _, k := range []string{"HTTP_ADDR", "DATABASE_URL", "NETWORK", "RPC_URL", "AMOY_RPC", "SIGNER_KEY_FILE",
 		"SIGNER_KEYSTORE_FILE", "SIGNER_KEYSTORE_PASSWORD_FILE", "MIGRATE_ON_START", "MAX_TIMEOUT_SECONDS",
-		"POLL_INTERVAL", "RECOVERY_AFTER", "FINALITY_DEPTH", "EGRESS_PORTS", "ADMIN_ADDR", "MANDATE_TTL"} {
+		"POLL_INTERVAL", "RECOVERY_AFTER", "FINALITY_DEPTH", "EGRESS_PORTS", "ADMIN_ADDR", "METRICS_ADDR", "MANDATE_TTL"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("AMOY_RPC", "https://amoy.example")
@@ -120,6 +120,31 @@ func TestFromEnv(t *testing.T) {
 			t.Fatal("accepted a keystore without a password file")
 		}
 	})
+}
+
+// METRICS_ADDR is optional and never shares a port with the agent or the
+// admin listener.
+func TestMetricsAddr(t *testing.T) {
+	t.Setenv("AMOY_RPC", "https://amoy.example")
+	t.Setenv("HTTP_ADDR", "127.0.0.1:8080")
+	t.Setenv("ADMIN_ADDR", "127.0.0.1:8081")
+	for addr, ok := range map[string]bool{
+		"":               true,
+		"127.0.0.1:9464": true,
+		"0.0.0.0:9464":   true,
+		":8080":          false,
+		"127.0.0.1:8081": false,
+		"9464":           false,
+	} {
+		t.Setenv("METRICS_ADDR", addr)
+		c, err := FromEnv()
+		if (err == nil) != ok {
+			t.Errorf("METRICS_ADDR=%q: err = %v, want ok %v", addr, err, ok)
+		}
+		if err == nil && c.MetricsAddr != addr {
+			t.Errorf("METRICS_ADDR=%q read as %q", addr, c.MetricsAddr)
+		}
+	}
 }
 
 // The admin and agent listeners must not overlap even when the strings

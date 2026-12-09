@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/x402-foundation/x402/go/v2/types"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/budgets"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/channels"
@@ -30,6 +31,7 @@ import (
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/policy"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/requirements"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 // ValidAfterSkew backdates validAfter, so a chain whose clock is slightly
@@ -172,7 +174,11 @@ func Reserve(ctx context.Context, tx pgx.Tx, r ReserveRequest) (Reservation, err
 	if o := rules.Origin(origin); o != nil && o.DailyMax != nil {
 		originMax = o.DailyMax.Int()
 	}
-	usage, err := budgets.Lock(ctx, tx, r.AgentID, period, rules.DailyMax.Int(), origin, originMax)
+	// FOR UPDATE on the budget and counterparty rows: where concurrent
+	// payments of one agent queue (the span shows the wait).
+	lctx, lspan := telemetry.Start(ctx, "budgets.lock")
+	usage, err := budgets.Lock(lctx, tx, r.AgentID, period, rules.DailyMax.Int(), origin, originMax)
+	telemetry.End(lspan, err)
 	if err != nil {
 		return Reservation{}, err
 	}
@@ -220,6 +226,8 @@ func Reserve(ctx context.Context, tx pgx.Tx, r ReserveRequest) (Reservation, err
 		pick  *candidate
 		first *DeniedError
 	)
+	_, espan := telemetry.Start(ctx, "policy.evaluate", attribute.Int("spendgate.choices", len(r.Choices)),
+		attribute.Int("spendgate.policy_version", active.Version))
 	for _, c := range order(rules, r.Choices) {
 		if c.IsBatch() {
 			if d := batchAllowed(rules, c); d != nil {
@@ -254,8 +262,16 @@ func Reserve(ctx context.Context, tx pgx.Tx, r ReserveRequest) (Reservation, err
 		}
 	}
 	if pick == nil {
+		espan.SetAttributes(attribute.String("spendgate.decision", "deny"))
+		if first != nil {
+			espan.SetAttributes(attribute.String("spendgate.reason", string(first.Reason)))
+		}
+		espan.End()
 		return Reservation{}, first
 	}
+	espan.SetAttributes(attribute.String("spendgate.decision", string(pick.decision.Outcome)),
+		attribute.String("spendgate.scheme", pick.choice.Requirement.Scheme))
+	espan.End()
 
 	res := Reservation{Choice: pick.choice, PolicyVersion: active.Version}
 	if m != nil {

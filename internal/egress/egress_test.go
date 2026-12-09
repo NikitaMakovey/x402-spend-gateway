@@ -260,16 +260,55 @@ func TestIgnoresProxyEnvironment(t *testing.T) {
 }
 
 // http.ProxyFromEnvironment caches the environment on first use, so the test
-// above could pass with a proxy function configured. Check the transport.
+// above could pass with a proxy function configured. Check the transport
+// requests actually go through: the innermost round-tripper of the client's
+// chain (under the tracing wrapper and the test hook) is the guarded
+// transport, and it has no proxy function.
 func TestTransportHasNoProxy(t *testing.T) {
-	tr, ok := New(Options{}).http.Transport.(*http.Transport)
-	if !ok {
-		t.Fatalf("transport is %T", New(Options{}).http.Transport)
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(srv.Close)
+	var (
+		inner http.RoundTripper
+		trips atomic.Int32
+	)
+	opts := testOptions()
+	opts.Transport = func(rt http.RoundTripper) http.RoundTripper {
+		inner = rt
+		return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			trips.Add(1)
+			return rt.RoundTrip(r)
+		})
+	}
+	c := New(opts)
+	req, err := c.NewRequest(t.Context(), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Do(req); err != nil {
+		t.Fatal(err)
+	}
+	if trips.Load() != 1 {
+		t.Fatalf("the request did not go through the wrapped chain (%d round trips)", trips.Load())
+	}
+	tr, ok := inner.(*http.Transport)
+	if !ok || tr != c.base {
+		t.Fatalf("the chain ends at %T, not at the guarded transport", inner)
 	}
 	if tr.Proxy != nil {
 		t.Fatal("egress transport has a Proxy function")
 	}
+	if tr.DialContext == nil {
+		t.Fatal("egress transport dials without the guard")
+	}
+	// Without a hook the guarded transport is the only one under tracing.
+	if New(Options{}).base.Proxy != nil {
+		t.Fatal("egress transport has a Proxy function")
+	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func testOptions() Options {
 	return Options{

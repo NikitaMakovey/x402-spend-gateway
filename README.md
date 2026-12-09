@@ -23,7 +23,8 @@ The x402 SDK caps a single payment (`SpendControls`). Agents also need daily and
 | I4 | Indexer (finalized-only, reorg staging, stall alert, RPC quorum) + ledger↔chain reconciliation ([ADR-0006](docs/adr/0006-finality-via-finalized-tag.md)) | done · [v0.0.6](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.6) |
 | R1 | Rust `batch-settlement` voucher verifier ([x402-batch-settlement-rs](https://github.com/NikitaMakovey/x402-batch-settlement-rs)) | [v0.0.1](https://github.com/NikitaMakovey/x402-batch-settlement-rs/releases/tag/v0.0.1) (separate repo) |
 | R2 | Gateway side of `batch-settlement`: channels, escrow accounting, contract indexing, `channel_overclaim` recon ([ADR-0007](docs/adr/0007-batch-settlement-channel-accounting.md)); Rust hub ([x402-batch-settlement-rs](https://github.com/NikitaMakovey/x402-batch-settlement-rs) `x402-batch-settlement-hub`) and the cross-repo e2e (`make e2e-batch`: 1000 vouchers → 1 claim) | [v0.0.7](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.7) + hub [v0.0.2](https://github.com/NikitaMakovey/x402-batch-settlement-rs/releases/tag/v0.0.2) |
-| I7 | Observability, load tests, final threat model | next |
+| I7 | Observability (OTel traces, Prometheus `/metrics` on the admin listener, Grafana/Jaeger stack), k6 load tests and a ledger benchmark against a mock facilitator ([numbers](#load-tests-mock-facilitator)), final threat-model pass | [v0.0.8](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.8) |
+| I8 | Publication: README top, `make demo`, v0.1.0 | next |
 
 Changelog: [CHANGELOG.md](CHANGELOG.md) · Full plan: [docs/iterations.md](docs/iterations.md) · Threat model: [docs/threat-model.md](docs/threat-model.md) · ADRs: [docs/adr](docs/adr)
 
@@ -336,6 +337,135 @@ The key never appears in a tool result or error:
 - redirects from the gateway are not followed.
 
 It can still be read by anything that runs as your user, including the agent's own shell tool. Keep the file outside the project. Consider [permission deny rules](https://docs.claude.com/en/docs/claude-code/settings) such as `Read(~/.config/spendgate/**)`. Rely on the gateway: it listens on loopback, the key only spends within the policy, and `spendctl agent rotate-key` replaces it. See the [threat model](docs/threat-model.md).
+
+### Observability
+
+**Traces (OpenTelemetry).** Off unless configured with the standard `OTEL_*` variables: `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or `OTEL_TRACES_EXPORTER=otlp`) turns on OTLP export, `OTEL_EXPORTER_OTLP_PROTOCOL` is `http/protobuf` (default) or `grpc`, and `OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none` turn it off. `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_TRACES_SAMPLER` are honoured.
+
+A paid `POST /v1/fetch` produces one trace:
+
+- the server span, which otelhttp names after the route (`POST /v1/fetch`);
+- `gateway.send` and `egress GET` for the unpaid request and the paid retry;
+- `gateway.reserve`, which wraps `budgets.lock`, `policy.evaluate` and `ledger.hold`, all in one transaction;
+- `signer.sign_intent` and `gateway.record_submission`;
+- `channels.acquire_lease` for a batch-settlement payment (the wait for the channel's lease);
+- the otelpgx spans of every SQL statement (statement text only, never parameters).
+
+The background jobs have their own root spans: `indexer.tick`, `finality.tick`, `recon.run` and `recovery.tick`.
+
+What never ends up in a trace:
+
+- Headers are not recorded.
+- Every span passes through a redactor before any exporter sees it. `url.full` keeps only scheme, host and path; `url.query` and `url.fragment` become `REDACTED`. In every other attribute, event, status description and span name, each URL loses its userinfo and everything from its first `?` or `#` to its end (the next whitespace, or the closing quote of a quoted URL), whatever characters the query holds.
+- The egress client sends no `traceparent`, `tracestate` or `baggage` to sellers.
+- On the agent listener, an incoming `traceparent` starts a new trace with a link to the caller's span, so an agent cannot join the gateway's traces or force them to be sampled.
+
+**Metrics (Prometheus).** `GET /metrics` is served on the **admin listener** (`ADMIN_ADDR`, loopback by default), or, when `METRICS_ADDR` is set, on a listener of its own that serves nothing else (so a scraper can reach the metrics without reaching the admin API, e.g. from docker on Linux). Never on the agent listener, which answers 404. The endpoint is unauthenticated, so restrict who can reach that port. Every label value comes from a closed set defined in code. No agent id, origin, URL or wallet address is ever a label, unmatched paths are counted as `route="unmatched"`, and status codes net/http does not know (a seller may answer any code, and `/v1/fetch` passes it through) as `code="other"`.
+
+| metric | labels | source |
+|---|---|---|
+| `spendgate_http_request_duration_seconds` (histogram) | `listener` (agent, admin, metrics), `route` (mux pattern), `code` (known status or `other`) | every request (`/metrics` and `/healthz` are measured but not traced) |
+| `spendgate_fetch_outcomes_total` | `outcome` (`ok`, `replayed`, or the error code) | `/v1/fetch` answers |
+| `spendgate_payments_total` | `scheme` (`exact`, `batch-settlement`), `result` (`submitted`, `not_delivered`) | signed payloads sent to sellers |
+| `spendgate_policy_denials_total` | `reason` (policy reason code) | refused reservations |
+| `spendgate_finality_resolutions_total` | `result` (`settled`, `voided`) | finality poller |
+| `spendgate_recon_runs_total` | `status` (`clean`, `discrepancies`, `stale`, `failed`) | `recon run` in this process |
+| `spendgate_intents` | `state` | database, at scrape time |
+| `spendgate_ledger_transactions_total` | `kind` (`fund`, `hold`, `post`, `void`, `channel_claim`, …) | database (ledger postings) |
+| `spendgate_recon_open_discrepancies` | `kind` | database (unresolved findings) |
+| `spendgate_channels` | `network`, `status` | database (channels by status) |
+| `spendgate_channel_{held,escrow,claimed}_units` | `network` | database (ADR-0007 accounting, atomic units summed over tokens) |
+| `spendgate_batch_settlement_state` (0/1) | `state` (`off`, `on`, `unverified`, `code_unreadable`, `code_mismatch`) | startup contract code check (the batch `ALERT`s) |
+| `spendgate_batch_corrective_failures_total` | `reason` (`overcharge`, `failed`) | corrective 402s not paid (`overcharge` is the "would pay twice" `ALERT`) |
+| `spendgate_chain_finalized_block`, `spendgate_chain_finalized_head_age_seconds`, `spendgate_chain_finalized_head_unchanged_seconds` | `network` | indexer (when `INDEXER_ENABLED`) |
+| `spendgate_indexer_cursor_block`, `spendgate_indexer_cursor_lag_blocks` | `network` | indexer |
+| `spendgate_indexer_halted`, `spendgate_indexer_finality_stalled`, `spendgate_indexer_behind` (0/1) | `network` | indexer (the `ALERT` conditions of I8) |
+| `spendgate_metrics_db_errors_total` | none | failed scrape-time queries |
+
+Database-backed metrics are computed by a few `GROUP BY` queries over whole tables, one after another on one pool connection. They run at most every 10 s, each under a 5 s timeout, in one background refresh at a time: a scrape waits for a running refresh at most 2 s and is otherwise answered from the previous result, so a slow database never queues scrapes or makes them time out. On large tables they need counters or a summary table (not done yet). Go runtime and process metrics are included as well.
+
+**Local stack.** `make obs-up` starts the following, digest-pinned and bound to 127.0.0.1 (`deploy/observability`):
+
+- an OTel collector (OTLP on `:4317` gRPC and `:4318` HTTP) that forwards traces to Jaeger (UI on `:16686`);
+- Prometheus on `:9090`, scraping `host.docker.internal:8081` (`serve`) and `:18081` (the load-test gateway). That works with Docker Desktop; on Linux set `METRICS_ADDR` to an address the docker bridge reaches and scrape it instead. Alert rules (`deploy/observability/alerts.yml`, unit-tested by `make obs-check` with promtool) cover every `ALERT` log line of the gateway (indexer halted, finality stalled, indexer behind, batch contract code unreadable or mismatched, a corrective 402 that would pay twice) plus a gateway that is down, an indexer that never read a finalized head, recon discrepancies and metrics query errors;
+- Grafana on `:3000`, with an anonymous viewer and the provisioned `spendgate` dashboard: payments, denials, latency p50/p95/p99, outcomes, intents, ledger postings/s, channel held and escrow, finality lag, cursor lag, indexer health and recon.
+
+`make obs-down` removes the stack.
+
+```sh
+make obs-up
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 OTEL_SERVICE_NAME=spendgate make run
+```
+
+### Load tests (mock facilitator)
+
+The k6 script `loadtest/k6/fetch.js` drives the gateway's `POST /v1/fetch`. Each iteration is one paid request:
+
+- the gateway receives a `402` from the seller;
+- it reserves the payment (policy, budget lock and ledger hold, in one transaction) and signs it;
+- it retries with the payment, records the submission, and returns the seller's `200`.
+
+`loadtest/loadenv` runs, in one process, the real gateway with its real Postgres schema, the demo seller and a **mock facilitator** (`internal/mockfacilitator`). The mock is the SDK facilitator with an in-memory signer. It recovers the EIP-712 signature and refuses a replayed authorization, but there is no chain, RPC or gas. No real chain is ever involved. Finality, the indexer, recon and batch-settlement channels are not running during the load test.
+
+The load is **closed loop**: each virtual user (VU) sends its next request when the previous one is answered, so req/s ≈ VUs / mean latency, and a single number only describes one concurrency. `make load` therefore takes a list of VU counts. Each run starts a fresh gateway with fresh agents, runs a 10 s unmeasured warm-up (pool and keep-alive connections), then measures for 60 s, and records the CPU time of the gateway process and of the Postgres container and Postgres's `xact_commit`.
+
+- `many`: each VU pays as its own agent (its own wallet and budget row), so no agent ever has two requests in flight. This measures how the gateway scales across agents.
+- `one`: every VU pays as the same agent. Its reservations serialize on that agent's budget row (`FOR UPDATE`, I2), the wallet's advisory lock, and the wallet balance read under both. This measures the per-agent ceiling.
+- `make bench-ledger` (`loadtest/ledgerbench`) measures the ledger directly, with no HTTP. `cycle` runs a payment's ledger work as separate transactions: intent, hold, then post as settled. `fund` runs one 2-entry deposit posting, which takes no wallet lock and reads no balance, so it is the raw write rate, not the hold path that limits payments. Both use 16 workers on 16 wallets, then `cycle` runs again on one wallet with 0 to 300 000 earlier deposits.
+
+```sh
+make load                                        # LOAD_VUS=32, both scenarios, ~4 min; results in loadtest/out/load.txt
+LOAD_VUS="8 16 32 64" LOAD_POOL=64 make load     # the sweep below (~13 min)
+LOAD_SCENARIOS=one LOAD_POOL=64 LOAD_HISTORY=100000 make load   # one long-lived wallet
+make bench-ledger                                # BENCH_WORKERS, BENCH_WALLETS, BENCH_DURATION, BENCH_PREFILL, BENCH_HISTORY
+```
+
+On Linux the k6 container uses the host network. With Docker Desktop it reaches the gateway through `host.docker.internal`, shares the VM's CPUs with Postgres, and adds a host-to-VM hop to every measured latency. `K6_NATIVE=1` uses a local `k6` binary instead.
+
+**Measured on 2026-12-09 on a dev laptop**: Apple M1 Pro, 8 cores (6 performance + 2 efficiency), 16 GiB RAM, macOS 27.0.1. Postgres 17.12 ran in Docker Desktop (VM with 8 CPUs, 8 GB) **on tmpfs**, so WAL fsync cost nothing; real storage adds it to each of the 4 write transactions per payment. k6 2.4.0 also ran in the VM. The gateway ran natively with `pool_max_conns=64`. **Mock facilitator**, no chain. Every run had 0 failed requests and 100% checks.
+
+`many`, fresh wallets (one agent per VU):
+
+| VUs | paid req/s | p50 | p95 | p99 | max | requests | CPU: gateway process / Postgres |
+|---|---|---|---|---|---|---|---|
+| 8 | 194 | 40 ms | 50 ms | 65 ms | 95 ms | 11 663 | 0.83 / 1.19 cores |
+| 16 | 272 | 57 ms | 71 ms | 96 ms | 253 ms | 16 346 | 1.00 / 1.92 cores |
+| 32 | **331** | 94 ms | 119 ms | 152 ms | 422 ms | 19 886 | 1.06 / 2.63 cores |
+| 64 | 387 | 152 ms | 231 ms | 413 ms | 1.02 s | 23 288 | 1.23 / 3.21 cores |
+
+`one`, a single agent:
+
+| VUs | wallet history | paid req/s | p50 | p95 | p99 | max | requests |
+|---|---|---|---|---|---|---|---|
+| 8 | fresh | 73 | 105 ms | 135 ms | 160 ms | 213 ms | 4 415 |
+| 16 | fresh | 77 | 204 ms | 230 ms | 256 ms | 454 ms | 4 657 |
+| 32 | fresh | **69** | 443 ms | 847 ms | 1.19 s | 1.71 s | 4 146 |
+| 64 | fresh | 74 | 426 ms | 3.05 s | 9.57 s | 17.2 s | 4 486 |
+| 32 | 100 000 earlier deposits | **43** | 752 ms | 800 ms | 834 ms | 873 ms | 2 592 |
+
+Ledger benchmark, 16 workers:
+
+| run | wallets | history per wallet | postings/s | payments/s | p50 | p95 | p99 |
+|---|---|---|---|---|---|---|---|
+| `cycle` (intent + hold + post) | 16 | fresh | **977** | 488 | 13.8 ms | 17.7 ms | 22.0 ms |
+| `cycle` | 16 | 20 000 | 782 | 391 | 17.4 ms | 23.7 ms | 28.4 ms |
+| `fund` (one deposit, no lock, no balance read) | 16 | fresh | 1 848 | — | 8.4 ms | 11.0 ms | 15.3 ms |
+| `cycle` | 1 | fresh | 363 | 182 | 69 ms | 84 ms | 97 ms |
+| `cycle` | 1 | 20 000 | 266 | 133 | 98 ms | 118 ms | 130 ms |
+| `cycle` | 1 | 100 000 | 129 | 64 | 225 ms | 246 ms | 266 ms |
+| `cycle` | 1 | 300 000 | 52 | 26 | 581 ms | 625 ms | 636 ms |
+
+Latencies in the ledger table are per posting transaction. A posting is one ledger transaction with 2 entries.
+
+How to read these numbers:
+
+- **One agent has a ceiling of about 70 to 80 paid requests per second on this machine, whatever the concurrency.** Adding VUs only adds queueing: at 8 VUs `one` already runs at its ceiling, and at 64 VUs the waits become very uneven (p50 0.4 s, p99 9.6 s). The serialized part is about 13 ms per payment: the budget row lock, the wallet advisory lock and the balance read. It does not use much CPU (about 0.4 cores for the gateway and as much for Postgres). This is the cost of I2 (no overspend under concurrency). An agent that needs more must be split into several agents.
+- **A hold reads the wallet's whole ledger history.** `ledger.Hold` sums every entry of the wallet account while it holds both locks, so the per-wallet rate falls as history grows: 363 → 52 postings/s from a fresh wallet to 300 000 earlier deposits, and `one` falls from 69 to 43 req/s with 100 000. The `many` and fresh-wallet figures above describe **new wallets**. A long-lived agent is slower in proportion to its history. A running balance per account is the fix, and it is not done yet (see below).
+- **`many` scales sublinearly and nothing is CPU-bound.** Going from 8 to 64 VUs doubles throughput (194 → 387 req/s) while p50 rises from 40 to 152 ms. At 64 VUs the gateway process (gateway, demo seller and mock facilitator together) used 1.2 cores and Postgres 3.2 of the VM's 8. The limit is latency per request (round trips to Postgres through the Docker Desktop VM, commits), not a saturated core. Separate runs of the 32-VU `many` scenario on this laptop gave between 331 and 386 req/s.
+- **Each paid request is 6 Postgres transactions** (`xact_commit` per request, read-only included): the agent lookup by API key (read), `idempotency.Begin`, the reservation (budget lock, policy, intent, authorization, ledger hold), signing, loading the accepted requirements (read), and recording the submission. 4 of them write. The run with 100 000 deposits of history measured 8.0 per request. The extra commits were not explained (likely background autovacuum and analyze on the bulk-loaded tables).
+- **None of this is a production figure.** The run uses a laptop, Postgres in a VM on tmpfs, and a mock facilitator. A real facilitator adds its settlement latency (seconds onchain) to every request. The indexer, finality poller, recon and batch-settlement path were not under load.
+
+Not done yet: the hold's balance is a sum over the wallet's history, as shown above. A running balance per wallet account, kept under the same lock, would make it constant. That changes the no-overspend path (I2) and needs a migration, so it is deferred to a later iteration.
 
 ### End-to-end payment (offline)
 

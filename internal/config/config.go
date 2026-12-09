@@ -67,7 +67,13 @@ type Config struct {
 	// AdminAddr is the admin API listen address (ADMIN_ADDR, default
 	// 127.0.0.1:8081). It must differ from HTTPAddr: agent and admin APIs
 	// never share a listener (I9).
-	AdminAddr      string
+	AdminAddr string
+	// MetricsAddr (METRICS_ADDR, default empty) serves GET /metrics on a
+	// listener of its own instead of the admin listener, so a scraper (e.g.
+	// Prometheus in docker on Linux) can reach the metrics without reaching
+	// the admin API. It must differ from HTTPAddr and AdminAddr; the
+	// endpoint is unauthenticated.
+	MetricsAddr    string
 	DatabaseURL    string
 	Network        x402.Network
 	RPCURL         string
@@ -168,6 +174,7 @@ func FromEnv() (Config, error) {
 	c := Config{
 		HTTPAddr:                   getenv("HTTP_ADDR", "127.0.0.1:8080"),
 		AdminAddr:                  getenv("ADMIN_ADDR", "127.0.0.1:8081"),
+		MetricsAddr:                os.Getenv("METRICS_ADDR"),
 		DatabaseURL:                os.Getenv("DATABASE_URL"),
 		Network:                    x402.ParseNetwork(getenv("NETWORK", string(PolygonAmoy))),
 		RPCURL:                     getenv("RPC_URL", os.Getenv("AMOY_RPC")),
@@ -203,6 +210,15 @@ func FromEnv() (Config, error) {
 		return Config{}, fmt.Errorf("config: ADMIN_ADDR / HTTP_ADDR: %w", err)
 	} else if same {
 		return Config{}, errors.New("config: ADMIN_ADDR must not share a port with HTTP_ADDR (the admin API needs its own listener)")
+	}
+	if c.MetricsAddr != "" {
+		for name, other := range map[string]string{"HTTP_ADDR": c.HTTPAddr, "ADMIN_ADDR": c.AdminAddr} {
+			if same, err := SameListener(c.MetricsAddr, other); err != nil {
+				return Config{}, fmt.Errorf("config: METRICS_ADDR / %s: %w", name, err)
+			} else if same {
+				return Config{}, fmt.Errorf("config: METRICS_ADDR must not share a port with %s (metrics get their own listener)", name)
+			}
+		}
 	}
 	if v := os.Getenv("FINALITY_DEPTH"); v != "" {
 		if c.FinalityDepth, err = strconv.ParseUint(v, 10, 64); err != nil {

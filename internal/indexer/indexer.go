@@ -68,11 +68,13 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/jackc/pgx/v5"
 	"github.com/x402-foundation/x402/go/v2/mechanisms/evm"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/channels"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/finality"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 // Event signatures (topic 0).
@@ -192,6 +194,7 @@ type Indexer struct {
 	verified      *types.Header
 	headSeen      bool
 	headNumber    uint64
+	headTime      uint64
 	lastAdvance   time.Time
 	stalled       bool
 	cursorSeen    bool
@@ -226,6 +229,7 @@ type Status struct {
 	Halted      error
 	Stalled     bool
 	HeadNumber  uint64
+	HeadTime    uint64 // the finalized head's block timestamp (Unix seconds)
 	LastAdvance time.Time
 	// Cursor and Lag are as of the last tick that read the cursor; Behind
 	// is Stats.Behind.
@@ -247,8 +251,10 @@ func (ix *Indexer) Halted() error {
 func (ix *Indexer) Status() Status {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	return Status{Halted: ix.halted, Stalled: ix.stalled, HeadNumber: ix.headNumber, LastAdvance: ix.lastAdvance,
-		Cursor: ix.cursorNumber, Lag: ix.lag, Behind: ix.behind}
+	return Status{
+		Halted: ix.halted, Stalled: ix.stalled, HeadNumber: ix.headNumber, HeadTime: ix.headTime, LastAdvance: ix.lastAdvance,
+		Cursor: ix.cursorNumber, Lag: ix.lag, Behind: ix.behind,
+	}
 }
 
 // Finalized implements finality.Head: the newest finalized block the indexer
@@ -306,6 +312,13 @@ func (ix *Indexer) Run(ctx context.Context) error {
 func (ix *Indexer) Tick(ctx context.Context) (st Stats, err error) {
 	ix.tickMu.Lock()
 	defer ix.tickMu.Unlock()
+	ctx, tspan := telemetry.Start(ctx, "indexer.tick", attribute.String("spendgate.network", ix.Network))
+	defer func() {
+		tspan.SetAttributes(attribute.Int64("spendgate.indexer.finalized", int64(st.Finalized)), // #nosec G115 -- block numbers fit in int64
+			attribute.Int64("spendgate.indexer.cursor", int64(st.Cursor)), // #nosec G115 -- block numbers fit in int64
+			attribute.Int("spendgate.indexer.events", st.Events))
+		telemetry.End(tspan, err)
+	}()
 	if err := ix.Halted(); err != nil {
 		return Stats{}, err
 	}
@@ -441,7 +454,7 @@ func (ix *Indexer) watchStall(head *types.Header, now time.Time) Stats {
 			ix.log().Info("finalized head advancing again", "network", ix.Network,
 				"from", ix.headNumber, "to", head.Number, "stalled_for", now.Sub(ix.lastAdvance).Round(time.Second))
 		}
-		ix.headSeen, ix.headNumber, ix.lastAdvance, ix.stalled = true, head.Number.Uint64(), now, false
+		ix.headSeen, ix.headNumber, ix.headTime, ix.lastAdvance, ix.stalled = true, head.Number.Uint64(), head.Time, now, false
 		return Stats{}
 	}
 	if !ix.headSeen {

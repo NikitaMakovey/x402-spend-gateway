@@ -16,6 +16,7 @@ import (
 	batchsettlement "github.com/x402-foundation/x402/go/v2/mechanisms/evm/batch-settlement"
 	bsclient "github.com/x402-foundation/x402/go/v2/mechanisms/evm/batch-settlement/client"
 	"github.com/x402-foundation/x402/go/v2/types"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/channels"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/egress"
@@ -26,6 +27,7 @@ import (
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/policy"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/signer"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 // CodeChannelBusy: another request is paying on the same channel (here or
@@ -54,7 +56,9 @@ type BatchConfig struct {
 // (each signature after its reservation, I3), check the payload against
 // the reservations (I10), store it (I4), send it, and record the answer.
 func (x *exchange) payBatch(in intents.Intent, ch channels.Channel) idempotency.Response {
-	lease, err := channels.AcquireLease(x.ctx, x.s.cfg.DB, ch.ID, x.leaseTimeout(), x.leaseWait())
+	ctx, span := telemetry.Start(x.ctx, "channels.acquire_lease", attribute.String("spendgate.intent_id", in.ID.String()))
+	lease, err := channels.AcquireLease(ctx, x.s.cfg.DB, ch.ID, x.leaseTimeout(), x.leaseWait())
+	telemetry.End(span, err)
 	if errors.Is(err, channels.ErrBusy) {
 		// Nothing was signed: the retry with the same key continues this intent.
 		r := errorResponse(http.StatusConflict, CodeChannelBusy,
@@ -212,6 +216,11 @@ func (x *exchange) recordBatch(in intents.Intent, resp idempotency.Response, com
 		}
 		return x.lock.Complete(x.ctx, tx, resp)
 	})
+	result := "submitted"
+	if !complete {
+		result = "not_delivered"
+	}
+	telemetry.Payments.WithLabelValues(channels.SchemeBatch, result).Inc()
 	if err != nil {
 		x.s.cfg.Log.Error("record submission", "intent", in.ID, "err", err)
 		return errorResponse(http.StatusInternalServerError, CodeInternal, "internal error", intentHeader(in.ID))
@@ -227,6 +236,7 @@ func (x *exchange) batchSignFailed(in intents.Intent, err error) idempotency.Res
 	var denied *channels.DeniedError
 	switch {
 	case errors.As(err, &denied):
+		telemetry.PolicyDenials.WithLabelValues(string(denied.Reason)).Inc()
 		x.s.cfg.Log.Info("channel payment denied by policy", "agent", x.agent.ID, "intent", in.ID, "reason", denied.Reason)
 		resp := x.voidBatchResp(in, "denied: "+string(denied.Reason))
 		if resp != nil {
@@ -255,11 +265,13 @@ func (x *exchange) batchSignFailed(in intents.Intent, err error) idempotency.Res
 func (x *exchange) correctiveFailed(in intents.Intent, err error) idempotency.Response {
 	msg := "the seller's corrective 402 could not be paid; the first signed payment was sent and may still be claimed"
 	if errors.Is(err, channels.ErrOvercharge) {
+		telemetry.BatchCorrectiveFailures.WithLabelValues("overcharge").Inc()
 		x.s.cfg.Log.Warn("ALERT the seller's corrective 402 would pay the same request twice; not signing again",
 			"agent", x.agent.ID, "intent", in.ID, "origin", in.Origin, "err", err)
 		msg = "the seller's corrective 402 reports the payment it was just sent as already charged (paying it would pay the request twice); " +
 			"not paid again. The first signed payment was sent and may still be claimed"
 	} else {
+		telemetry.BatchCorrectiveFailures.WithLabelValues("failed").Inc()
 		x.s.cfg.Log.Error("corrective channel payment failed", "intent", in.ID, "err", err)
 	}
 	if resp := x.voidBatchResp(in, "corrective payment failed"); resp != nil {

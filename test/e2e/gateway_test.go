@@ -42,6 +42,7 @@ import (
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/requirements"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/signer"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store/pgtest"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/testchain"
 )
 
@@ -204,7 +205,10 @@ func newGateway(t *testing.T, o gwOptions) *gwEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gwSrv := httptest.NewServer(gw.Handler())
+	// Wired as in `spendgate serve` (cmd/gateway listeners, tested there):
+	// tracing and metrics middleware on both listeners, /metrics on the
+	// admin listener only.
+	gwSrv := httptest.NewServer(telemetry.AgentHandler(gw.Handler()))
 	t.Cleanup(gwSrv.Close)
 	e.gatewayURL = gwSrv.URL
 
@@ -219,7 +223,11 @@ func newGateway(t *testing.T, o gwOptions) *gwEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	admSrv := httptest.NewServer(adm.Handler())
+	reg, err := telemetry.NewRegistry(&telemetry.DBCollector{DB: pool, MinInterval: time.Nanosecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admSrv := httptest.NewServer(telemetry.AdminHandler(adm.Handler(), reg))
 	t.Cleanup(admSrv.Close)
 	_, adminKey, err := admin.CreateKey(t.Context(), pool, "e2e-"+uuid.NewString())
 	if err != nil {

@@ -53,11 +53,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/x402-foundation/x402/go/v2/mechanisms/evm"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/intents"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/payments"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 // ErrFinalityRegressed: the finalized head is older than one already seen.
@@ -186,7 +188,19 @@ func (p *Poller) Run(ctx context.Context) error {
 }
 
 // Tick reads the finalized head once and resolves every open intent it can.
-func (p *Poller) Tick(ctx context.Context) (Stats, error) {
+func (p *Poller) Tick(ctx context.Context) (st Stats, err error) {
+	ctx, span := telemetry.Start(ctx, "finality.tick", attribute.String("spendgate.network", p.Network))
+	defer func() {
+		span.SetAttributes(attribute.Int("spendgate.finality.checked", st.Checked),
+			attribute.Int("spendgate.finality.settled", st.Settled), attribute.Int("spendgate.finality.voided", st.Voided))
+		telemetry.End(span, err)
+		telemetry.FinalityResolutions.WithLabelValues("settled").Add(float64(st.Settled))
+		telemetry.FinalityResolutions.WithLabelValues("voided").Add(float64(st.Voided))
+	}()
+	return p.tick(ctx)
+}
+
+func (p *Poller) tick(ctx context.Context) (Stats, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.Halted != nil {

@@ -308,7 +308,9 @@ func TestChannelAccountingModel(t *testing.T) {
 				cur = models[id]
 				ch := *res.Channel
 				if cur.sc+inc > cur.committed() {
-					amount := rapid.Int64Range(cur.sc+inc-cur.committed(), 60_000).Draw(rt, "deposit")
+					// After refunds the shortfall alone can exceed 60 000.
+					need := cur.sc + inc - cur.committed()
+					amount := rapid.Int64Range(need, max(need, 60_000)).Draw(rt, "deposit")
 					dep, n, err := f.deposit(ctx, ch, res.Intent.ID, amount)
 					if err != nil {
 						rt.Fatalf("deposit: %v", err)

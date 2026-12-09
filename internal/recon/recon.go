@@ -70,6 +70,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/x402-foundation/x402/go/v2/mechanisms/evm"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/channels"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/finality"
@@ -77,6 +78,7 @@ import (
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/payments"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 // Kind is the kind of a discrepancy.
@@ -209,7 +211,24 @@ func (r Report) Count(k Kind) int {
 
 // Run reconciles the window and stores the run and its discrepancies. A run
 // that fails is recorded as failed, with the error.
-func (r *Reconciler) Run(ctx context.Context, w Window) (Report, error) {
+func (r *Reconciler) Run(ctx context.Context, w Window) (rep Report, err error) {
+	ctx, span := telemetry.Start(ctx, "recon.run", attribute.String("spendgate.network", r.Network))
+	defer func() {
+		status := rep.Status
+		if err != nil {
+			status = "failed"
+		}
+		if status != "" {
+			telemetry.ReconRuns.WithLabelValues(status).Inc()
+		}
+		span.SetAttributes(attribute.String("spendgate.recon.status", status),
+			attribute.Int("spendgate.recon.discrepancies", len(rep.Discrepancies)))
+		telemetry.End(span, err)
+	}()
+	return r.runRecorded(ctx, w)
+}
+
+func (r *Reconciler) runRecorded(ctx context.Context, w Window) (Report, error) {
 	if (w.FromBlock != nil || w.ToBlock != nil) && (w.FromTime != nil || w.ToTime != nil) {
 		return Report{}, errors.New("recon: give a block range or a time window, not both")
 	}

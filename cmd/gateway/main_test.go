@@ -17,7 +17,9 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
 
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/config"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/gateway"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/telemetry"
 )
 
 func TestHealthz(t *testing.T) {
@@ -28,6 +30,66 @@ func TestHealthz(t *testing.T) {
 	}
 	if got := rec.Body.String(); got != `{"status":"ok"}` {
 		t.Fatalf("body = %s", got)
+	}
+}
+
+// The listeners `serve` starts: /metrics on the admin listener (or only on
+// METRICS_ADDR when set), never on the agent listener; the admin API never
+// on the agent or metrics listener.
+func TestListenersServeMetricsOnAdminOnly(t *testing.T) {
+	reg, err := telemetry.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := func(name string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, name) })
+	}
+	get := func(srv *http.Server, path string) (int, string) {
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code, rec.Body.String()
+	}
+	cfg := config.Config{HTTPAddr: "127.0.0.1:8080", AdminAddr: "127.0.0.1:8081"}
+	for _, metricsAddr := range []string{"", "127.0.0.1:9464"} {
+		cfg.MetricsAddr = metricsAddr
+		servers := listeners(cfg, api("agent-api"), api("admin-api"), reg)
+		byAddr := map[string]*http.Server{}
+		for _, srv := range servers {
+			byAddr[srv.Addr] = srv
+		}
+		agent, admin := byAddr[cfg.HTTPAddr], byAddr[cfg.AdminAddr]
+		if agent == nil || admin == nil || len(byAddr) != len(servers) {
+			t.Fatalf("METRICS_ADDR=%q: listeners %v", metricsAddr, byAddr)
+		}
+		if code, body := get(agent, "/metrics"); body != "agent-api" || code != http.StatusOK {
+			t.Errorf("METRICS_ADDR=%q: agent GET /metrics = %d %q, want the agent API (which has no such route)", metricsAddr, code, body)
+		}
+		if _, body := get(admin, "/admin/v1/agents"); body != "admin-api" {
+			t.Errorf("METRICS_ADDR=%q: admin listener does not serve the admin API", metricsAddr)
+		}
+		code, body := get(admin, "/metrics")
+		if metricsAddr == "" {
+			if code != http.StatusOK || !strings.Contains(body, "go_goroutines") {
+				t.Errorf("admin GET /metrics = %d, want the metrics", code)
+			}
+			if len(servers) != 2 {
+				t.Errorf("%d listeners, want 2", len(servers))
+			}
+			continue
+		}
+		if strings.Contains(body, "go_goroutines") {
+			t.Error("METRICS_ADDR set: the admin listener still serves the metrics")
+		}
+		m := byAddr[metricsAddr]
+		if m == nil || len(servers) != 3 {
+			t.Fatalf("METRICS_ADDR set: listeners %v", byAddr)
+		}
+		if code, body := get(m, "/metrics"); code != http.StatusOK || !strings.Contains(body, "go_goroutines") {
+			t.Errorf("metrics listener GET /metrics = %d", code)
+		}
+		if code, body := get(m, "/admin/v1/agents"); code != http.StatusNotFound || strings.Contains(body, "admin-api") {
+			t.Errorf("metrics listener reaches the admin API: %d %q", code, body)
+		}
 	}
 }
 
