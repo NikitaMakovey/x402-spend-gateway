@@ -21,7 +21,8 @@ The x402 SDK caps a single payment (`SpendControls`). Agents also need daily and
 | I3 | Policy engine + human-approved mandates, admin API, `spendctl` ([ADR-0005](docs/adr/0005-offchain-policy-vs-onchain-session-keys.md)) | done · [v0.0.4](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.4) |
 | I5 | Thin MCP server (`pay`, `get_budget`, `request_mandate`) for Claude Code and other agents | done · [v0.0.5](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.5) |
 | I4 | Indexer (finalized-only, reorg staging, stall alert, RPC quorum) + ledger↔chain reconciliation ([ADR-0006](docs/adr/0006-finality-via-finalized-tag.md)) | done · [v0.0.6](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.6) |
-| R1 | Rust `batch-settlement` voucher verifier (separate repo) | next |
+| R1 | Rust `batch-settlement` voucher verifier ([x402-batch-settlement-rs](https://github.com/NikitaMakovey/x402-batch-settlement-rs)) | [v0.0.1](https://github.com/NikitaMakovey/x402-batch-settlement-rs/releases/tag/v0.0.1) (separate repo) |
+| R2 | Rust batch-settlement hub + gateway channel accounting | next |
 
 Changelog: [CHANGELOG.md](CHANGELOG.md) · Full plan: [docs/iterations.md](docs/iterations.md) · Threat model: [docs/threat-model.md](docs/threat-model.md) · ADRs: [docs/adr](docs/adr)
 

@@ -258,6 +258,7 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
 - **DoD.** Все Go-векторы проходят. Proptest на 10k случаев зелёный. Есть README.
 - **Позже, после 5 янв:** cargo-fuzz на декодер, criterion с per-core цифрой, описанием CPU и командой запуска, без прямого сравнения с 533k у Polygon.
 - **Демо.** `cargo test` и таблица векторов.
+- **Статус: готово** — [x402-batch-settlement-rs v0.0.1](https://github.com/NikitaMakovey/x402-batch-settlement-rs/releases/tag/v0.0.1): 65 payload-векторов + 4 сессии от Go SDK v2.33.0 (сессии сверены с Go resource server), 11 задокументированных расхождений, proptest 10k зелёный, CI зелёный.
 - **Риски.** Rust ещё изучается, API alloy 2.x нужно сверять с docs.rs. Если R1 сорвётся, R2 не начинаем. Готовый R1 отправляем рекрутеру как follow-up.
 
 ### И2. Gateway core (21 дек – 6 янв, половина нагрузки в праздники)
