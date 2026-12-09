@@ -15,8 +15,10 @@
 //   - otherwise: still pending, checked again on the next tick.
 //
 // Nothing is ever posted from the seller's PAYMENT-RESPONSE or from an
-// unfinalized block. The finalized head must not move backwards (part of I8;
-// the hash check against stored blocks comes with the indexer in I4).
+// unfinalized block. The finalized head must not move backwards (part of I8);
+// the hash check against stored blocks is the indexer's (internal/indexer).
+// In spendgate serve the poller's Head is the indexer (its verified cursor
+// block), and Poller.Halted pauses the poller while the indexer is halted.
 //
 // Each tick checks at most Batch intents, continuing from where the previous
 // tick stopped and wrapping around, so old intents that stay pending for the
@@ -60,6 +62,9 @@ import (
 
 // ErrFinalityRegressed: the finalized head is older than one already seen.
 var ErrFinalityRegressed = errors.New("finality: finalized head moved backwards")
+
+// ErrHalted: the poller is paused because its Halted check failed.
+var ErrHalted = errors.New("finality: paused: the finalized chain cannot be trusted")
 
 // Head returns the newest block the chain considers final.
 type Head interface {
@@ -134,7 +139,11 @@ type Poller struct {
 	Interval time.Duration
 	// Batch is the most intents checked per tick; zero means 100.
 	Batch int
-	Log   *slog.Logger
+	// Halted, if set, is checked before every tick: a non-nil error (the
+	// indexer found that the node's finalized chain differs from the stored
+	// one, I8) pauses settling and voiding, which would read the same node.
+	Halted func() error
+	Log    *slog.Logger
 
 	mu            sync.Mutex
 	lastFinalized *big.Int
@@ -177,6 +186,11 @@ func (p *Poller) Run(ctx context.Context) error {
 func (p *Poller) Tick(ctx context.Context) (Stats, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.Halted != nil {
+		if err := p.Halted(); err != nil {
+			return Stats{}, fmt.Errorf("%w: %w", ErrHalted, err)
+		}
+	}
 
 	chainID, err := evm.GetEvmChainId(p.Network)
 	if err != nil {

@@ -98,6 +98,48 @@ type Config struct {
 	// MandateTTL is how long a mandate waits for a decision and, once
 	// approved, for the agent's retry (MANDATE_TTL, default 1h).
 	MandateTTL time.Duration
+
+	// QuorumRPCURL is an optional second RPC (RPC_URL_QUORUM): the indexer
+	// halts unless both report the same finalized block hash.
+	QuorumRPCURL string
+	// Indexer settings (ADR-0006).
+	Indexer IndexerConfig
+	// Reconciler settings.
+	ReconStuckMargin time.Duration // RECON_STUCK_MARGIN, default 5m
+	ReconPostGrace   time.Duration // RECON_POST_GRACE, default 1m
+	// ReconMaxCursorLag: a run whose indexer cursor block is older than this
+	// (by wall clock) is stale, not clean (RECON_MAX_CURSOR_LAG, default 15m).
+	ReconMaxCursorLag time.Duration
+}
+
+// Upper bounds of the indexer's block counts.
+const (
+	MaxIndexerRange = 10_000
+	MaxStagingDepth = 1_024
+)
+
+// IndexerConfig configures the chain indexer (internal/indexer).
+type IndexerConfig struct {
+	// Enabled runs the indexer inside `spendgate serve` (INDEXER_ENABLED,
+	// default true).
+	Enabled bool
+	// Interval between ticks (INDEXER_INTERVAL, default 5s).
+	Interval time.Duration
+	// MaxRange is the most blocks per eth_getLogs (INDEXER_MAX_RANGE, default 500).
+	MaxRange uint64
+	// StartBlock is where a new cursor starts (INDEXER_START_BLOCK); nil:
+	// the finalized head at the first run.
+	StartBlock *uint64
+	// RecordDeposits records finalized inbound transfers into agent wallets
+	// as ledger deposits (INDEXER_RECORD_DEPOSITS, default true).
+	RecordDeposits bool
+	// Staging records unfinalized blocks to watch reorgs (INDEXER_STAGING,
+	// default false), up to StagingDepth blocks (INDEXER_STAGING_DEPTH, 64).
+	Staging      bool
+	StagingDepth uint64
+	// StallAfter: alert when the finalized head has not advanced for this
+	// long (INDEXER_STALL_AFTER, default 60s).
+	StallAfter time.Duration
 }
 
 // FromEnv reads configuration from environment variables.
@@ -112,6 +154,7 @@ func FromEnv() (Config, error) {
 		SignerKeyFile:              os.Getenv("SIGNER_KEY_FILE"),
 		SignerKeystoreFile:         os.Getenv("SIGNER_KEYSTORE_FILE"),
 		SignerKeystorePasswordFile: os.Getenv("SIGNER_KEYSTORE_PASSWORD_FILE"),
+		QuorumRPCURL:               os.Getenv("RPC_URL_QUORUM"),
 	}
 	if _, ok := LookupAsset(c.Network, ""); !ok {
 		return Config{}, fmt.Errorf("config: unsupported network %q", c.Network)
@@ -145,6 +188,9 @@ func FromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("config: FINALITY_DEPTH: %w", err)
 		}
 	}
+	if err := c.readIndexer(); err != nil {
+		return Config{}, err
+	}
 	if c.SignerKeyFile != "" && c.SignerKeystoreFile != "" {
 		return Config{}, errors.New("config: set SIGNER_KEY_FILE or SIGNER_KEYSTORE_FILE, not both")
 	}
@@ -164,6 +210,77 @@ func (c Config) Allowlist() Allowlist {
 		}
 	}
 	return out
+}
+
+func (c *Config) readIndexer() error {
+	var err error
+	ix := &c.Indexer
+	if ix.Enabled, err = getboolDefault("INDEXER_ENABLED", true); err != nil {
+		return err
+	}
+	if ix.RecordDeposits, err = getboolDefault("INDEXER_RECORD_DEPOSITS", true); err != nil {
+		return err
+	}
+	if ix.Staging, err = getbool("INDEXER_STAGING"); err != nil {
+		return err
+	}
+	if ix.Interval, err = getduration("INDEXER_INTERVAL", 5*time.Second); err != nil {
+		return err
+	}
+	if ix.StallAfter, err = getduration("INDEXER_STALL_AFTER", time.Minute); err != nil {
+		return err
+	}
+	if ix.MaxRange, err = getuint("INDEXER_MAX_RANGE", 500); err != nil {
+		return err
+	}
+	if ix.StagingDepth, err = getuint("INDEXER_STAGING_DEPTH", 64); err != nil {
+		return err
+	}
+	if ix.MaxRange == 0 || ix.MaxRange > MaxIndexerRange {
+		return fmt.Errorf("config: INDEXER_MAX_RANGE must be between 1 and %d", MaxIndexerRange)
+	}
+	if ix.StagingDepth == 0 || ix.StagingDepth > MaxStagingDepth {
+		return fmt.Errorf("config: INDEXER_STAGING_DEPTH must be between 1 and %d", MaxStagingDepth)
+	}
+	if v := os.Getenv("INDEXER_START_BLOCK"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("config: INDEXER_START_BLOCK: %w", err)
+		}
+		ix.StartBlock = &n
+	}
+	if c.ReconStuckMargin, err = getduration("RECON_STUCK_MARGIN", 5*time.Minute); err != nil {
+		return err
+	}
+	if c.ReconPostGrace, err = getduration("RECON_POST_GRACE", time.Minute); err != nil {
+		return err
+	}
+	if c.ReconMaxCursorLag, err = getduration("RECON_MAX_CURSOR_LAG", 15*time.Minute); err != nil {
+		return err
+	}
+	if c.QuorumRPCURL != "" && c.QuorumRPCURL == c.RPCURL {
+		return errors.New("config: RPC_URL_QUORUM must be a different RPC than RPC_URL")
+	}
+	return nil
+}
+
+func getuint(key string, def uint64) (uint64, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("config: %s: %w", key, err)
+	}
+	return n, nil
+}
+
+func getboolDefault(key string, def bool) (bool, error) {
+	if os.Getenv(key) == "" {
+		return def, nil
+	}
+	return getbool(key)
 }
 
 func getbool(key string) (bool, error) {

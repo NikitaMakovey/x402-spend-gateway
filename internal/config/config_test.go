@@ -158,3 +158,60 @@ func TestSameListener(t *testing.T) {
 		}
 	}
 }
+
+func TestFromEnvIndexer(t *testing.T) {
+	for _, k := range []string{"INDEXER_ENABLED", "INDEXER_RECORD_DEPOSITS", "INDEXER_STAGING", "INDEXER_INTERVAL",
+		"INDEXER_STALL_AFTER", "INDEXER_MAX_RANGE", "INDEXER_STAGING_DEPTH", "INDEXER_START_BLOCK",
+		"RECON_STUCK_MARGIN", "RECON_POST_GRACE", "RECON_MAX_CURSOR_LAG", "RPC_URL_QUORUM", "RPC_URL", "NETWORK", "ADMIN_ADDR", "HTTP_ADDR"} {
+		t.Setenv(k, "")
+	}
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ix := c.Indexer
+	if !ix.Enabled || !ix.RecordDeposits || ix.Staging || ix.Interval != 5*time.Second || ix.StallAfter != time.Minute ||
+		ix.MaxRange != 500 || ix.StagingDepth != 64 || ix.StartBlock != nil ||
+		c.ReconStuckMargin != 5*time.Minute || c.ReconPostGrace != time.Minute || c.ReconMaxCursorLag != 15*time.Minute ||
+		c.QuorumRPCURL != "" {
+		t.Fatalf("defaults = %+v, recon %s/%s", ix, c.ReconStuckMargin, c.ReconPostGrace)
+	}
+	t.Setenv("INDEXER_ENABLED", "false")
+	t.Setenv("INDEXER_STAGING", "true")
+	t.Setenv("INDEXER_START_BLOCK", "123")
+	t.Setenv("INDEXER_STALL_AFTER", "30s")
+	t.Setenv("RPC_URL", "https://a.example")
+	t.Setenv("RPC_URL_QUORUM", "https://b.example")
+	if c, err = FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Indexer.Enabled || !c.Indexer.Staging || c.Indexer.StartBlock == nil || *c.Indexer.StartBlock != 123 ||
+		c.Indexer.StallAfter != 30*time.Second || c.QuorumRPCURL != "https://b.example" {
+		t.Fatalf("config = %+v", c.Indexer)
+	}
+	t.Setenv("INDEXER_MAX_RANGE", "10000")
+	t.Setenv("INDEXER_STAGING_DEPTH", "1024")
+	t.Setenv("RECON_MAX_CURSOR_LAG", "1h")
+	if c, err = FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Indexer.MaxRange != MaxIndexerRange || c.Indexer.StagingDepth != MaxStagingDepth || c.ReconMaxCursorLag != time.Hour {
+		t.Fatalf("limits = %+v, lag %s", c.Indexer, c.ReconMaxCursorLag)
+	}
+	for _, kv := range [][2]string{
+		{"INDEXER_MAX_RANGE", "0"}, {"INDEXER_MAX_RANGE", "10001"},
+		// cursor + range would overflow uint64.
+		{"INDEXER_MAX_RANGE", "18446744073709551615"},
+		{"INDEXER_STAGING_DEPTH", "0"}, {"INDEXER_STAGING_DEPTH", "1025"},
+		{"INDEXER_START_BLOCK", "-1"}, {"INDEXER_STALL_AFTER", "0s"}, {"RECON_MAX_CURSOR_LAG", "0s"},
+		{"INDEXER_ENABLED", "sometimes"}, {"RPC_URL_QUORUM", "https://a.example"}, // the same RPC is no quorum
+	} {
+		k, v := kv[0], kv[1]
+		t.Run(k+"="+v, func(t *testing.T) {
+			t.Setenv(k, v)
+			if _, err := FromEnv(); err == nil {
+				t.Fatalf("%s=%s accepted", k, v)
+			}
+		})
+	}
+}

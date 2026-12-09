@@ -53,6 +53,13 @@ func TestRunRejectsBadInvocations(t *testing.T) {
 		{[]string{"agent-create", "-name", "bot"}, "SIGNER_KEY_FILE or SIGNER_KEYSTORE_FILE is required"},
 		{[]string{"fund", "-amount", "0", "-ref", "x"}, "positive integer"},
 		{[]string{"fund", "-amount", "10"}, "-ref is required"},
+		{[]string{"indexer"}, "usage: spendgate indexer run"},
+		{[]string{"indexer", "run"}, "RPC_URL is required"},
+		{[]string{"recon"}, "usage: spendgate recon"},
+		{[]string{"recon", "bogus"}, "unknown recon command"},
+		{[]string{"recon", "run", "-from", "soon"}, "neither a block number"},
+		{[]string{"recon", "run"}, "DATABASE_URL is required"},
+		{[]string{"recon", "resolve"}, "-id is required"},
 	} {
 		err := run(tt.args, &bytes.Buffer{}, log)
 		if err == nil || !strings.Contains(err.Error(), tt.want) {
@@ -97,5 +104,27 @@ func TestRPCErrorsDoNotLeakURL(t *testing.T) {
 	}
 	if !errors.As(err1, new(*url.Error)) {
 		t.Fatalf("redacted error lost its cause: %T", err1)
+	}
+}
+
+func TestParseWindow(t *testing.T) {
+	w, err := parseWindow("10", "20")
+	if err != nil || *w.FromBlock != 10 || *w.ToBlock != 20 || w.FromTime != nil {
+		t.Fatalf("blocks: %+v, %v", w, err)
+	}
+	w, err = parseWindow("2026-12-01T00:00:00Z", "")
+	if err != nil || w.FromTime == nil || w.ToTime != nil || w.FromBlock != nil {
+		t.Fatalf("time: %+v, %v", w, err)
+	}
+	if w, err := parseWindow("", ""); err != nil || w.FromBlock != nil || w.FromTime != nil {
+		t.Fatalf("empty: %+v, %v", w, err)
+	}
+	for _, c := range [][2]string{
+		{"10", "2026-12-01T00:00:00Z"}, {"20", "10"}, {"yesterday", ""},
+		{"2026-12-02T00:00:00Z", "2026-12-01T00:00:00Z"},
+	} {
+		if _, err := parseWindow(c[0], c[1]); err == nil {
+			t.Errorf("parseWindow(%q, %q) accepted", c[0], c[1])
+		}
 	}
 }

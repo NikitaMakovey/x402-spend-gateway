@@ -5,6 +5,69 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [v0.0.6] - 2026-12-09 — I4: Indexer and reconciliation
+
+I4: chain indexer and ledger↔chain reconciliation.
+
+### Added
+- Migration `00006_indexer_recon.sql`:
+  - `chain_blocks`: finalized blocks (immutable) and staging blocks (`finalized = false`, only deletable). PK `(chain_id, number)`, unique `(chain_id, hash)`.
+  - `chain_events`: `authorization_used`, `authorization_canceled`, `transfer`, with token, authorizer/nonce or from/to/value. PK `(chain_id, tx_hash, log_index)`. Append-only, and only in finalized blocks.
+  - `chain_events_staging`: keyed by block hash, deleted with its block, with the same shape and value checks as `chain_events`.
+  - `indexer_cursor`: `last_finalized_number`, `last_finalized_hash`, `start_number`. A trigger refuses a lower number, another hash at the same number (`indexer_cursor_monotonic`, I8), a cursor that does not point at a finalized block (`indexer_cursor_finalized`, also on insert), a changed start and deletes.
+  - `recon_runs` and `recon_discrepancies`. A run is inserted `running` and finished once as `clean`, `discrepancies`, `stale` or `failed` (with `error`); after that it cannot be changed or deleted. A discrepancy is added only to a running run and can only be marked resolved, once. Neither table can be truncated.
+- `internal/indexer`:
+  - indexes `AuthorizationUsed`, `AuthorizationCanceled` and `Transfer` of the allowlisted token where an agent wallet is the authorizer, sender or recipient, up to the `finalized` head, in ranges of `INDEXER_MAX_RANGE` blocks;
+  - each range is one transaction: events, their blocks, deposits, intent `tx_hash` and a compare-and-set cursor;
+  - every log must be one the query asked for (a configured token, inside the queried blocks, an agent wallet in the topics) and carry the hash of the header the RPC returns for its height (`ErrInconsistentLogs`); a range commits only once the log backend knows its last block by hash;
+  - a range the provider refuses is retried with half the blocks, down to one; a tick indexes at most 20 ranges (`MaxRangesPerTick`; `Run` continues at once while behind) and is bounded by `TickTimeout` (2 min);
+  - `Halted()`, `Status()` and `Finalized()` never wait for a tick in progress.
+  - I8: a finalized head below the cursor fails the tick (no halt) before the hash check. The stored cursor block must keep its hash on the node, on every configured RPC; a mismatch is confirmed by asking the same RPC again for its finalized head (below the cursor: no halt) and the block. A confirmed mismatch halts the indexer (sticky; `Halted()`).
+  - `Indexer.Finalized()` (a `finality.Head`): the cursor block as last verified; `ErrNotVerified` before the first check, the halt error once halted.
+  - Stall alert: no new finalized block for `INDEXER_STALL_AFTER` (60 s) sets `Stalled` in the tick stats and `Status()`, and logs one `ALERT` error per stall. A cursor below the head that does not advance for as long sets `Behind` and logs one `ALERT indexer behind`; `Status()` has `Cursor` and `Lag`. The clock is injected.
+  - Optional two-RPC quorum (`RPC_URL_QUORUM`): the indexer uses the lower finalized head and halts if the two RPCs report different hashes there, at the cursor, or for any block it stores as finalized.
+  - Optional staging (`INDEXER_STAGING`): unfinalized blocks with `parent_hash` continuity and their events, read top-down to the highest staged block the node still has (one header per new block). A reorg drops the staged blocks above the fork point; staged blocks above a lagging node's latest block are kept and not counted in `StagingDropped`. Staging never feeds the ledger.
+  - Deposits (`INDEXER_RECORD_DEPOSITS`, default on): a finalized transfer into an agent wallet from a non-agent address becomes `ledger.Fund` with `external_ref = chain:{chainId}:0x{tx}:{logIndex}` (`indexer.EventRef`).
+  - A new cursor starts at `INDEXER_START_BLOCK`, or at the finalized head.
+- `internal/recon`: reconciles a block range or a time window against one database snapshot (closed before the chain is called) and the token state at the cursor block's hash. It reports `onchain_no_intent`, `posted_not_onchain`, `stuck_submitted`, `amount_mismatch`, `unrecorded_inflow` and `wallet_balance_drift`. `wallet_balance_drift` compares `balanceOf` with `wallet + held − in_transit + posted_ahead`, the two terms removing timing differences only (ADR-0006).
+  - `onchain_no_intent` ignores zero-value transfers (address poisoning) and pairs each `AuthorizationUsed` with the first transfer after it, so a plain transfer in a batch with an authorized one is reported.
+  - `posted_not_onchain` is judged once the cursor block's timestamp is `RECON_POST_GRACE` past the post (not by the cursor row's `updated_at`, which is fresh during a catch-up). A post whose authorization expired before the start block is reported when `authorizationState` is false (with a chain client), skipped when true, pending offline.
+  - A run whose cursor block is older than `RECON_MAX_CURSOR_LAG` (15 min) is `stale` and not clean.
+  - The report is JSON; every run is stored, failed runs with their error.
+- `spendgate indexer run [-once]`, `spendgate recon run [-from X] [-to Y] [-no-rpc]` (block numbers or RFC 3339 times; JSON on stdout; exit 1 on findings or a stale run, for cron) and `spendgate recon resolve -id N`.
+- `spendgate serve` runs the indexer in the background (`INDEXER_ENABLED`, default true). The finality poller reads its head from the indexer (`Indexer.Finalized`: the verified cursor block) and is gated on its halt (`finality.Poller.Halted`, `finality.ErrHalted`): it settles and voids only on blocks that passed I8 and the quorum checks, not before the indexer's first check after a start, and not while the indexer is halted.
+- Settings: `INDEXER_ENABLED`, `INDEXER_INTERVAL`, `INDEXER_MAX_RANGE` (1–10,000), `INDEXER_START_BLOCK`, `INDEXER_RECORD_DEPOSITS`, `INDEXER_STAGING`, `INDEXER_STAGING_DEPTH` (1–1,024), `INDEXER_STALL_AFTER`, `RPC_URL_QUORUM`, `RECON_STUCK_MARGIN`, `RECON_POST_GRACE`, `RECON_MAX_CURSOR_LAG`.
+- `internal/testchain`: `Mint`, `Transfer`, `SignAuthorization`, `ExecuteAuthorization` (payments with the agent key outside the gateway), `Fork` (reorg on the simulated backend), `Head`, `HeaderAt`, `RandomNonce`.
+- ADR-0006: finality via the `finalized` tag (Polygon PoS milestones, the September 2025 milestone stall), why the ledger follows finalized blocks only, what staging is for, the reconciler's definitions, and the deviations from the schema sketch.
+- `docs/blog/finality-draft.md`: outline of post 2, with placeholders for the `cmd/finality-probe` data still to be collected.
+- Tests:
+  - `internal/indexer`:
+    - ranges and resume;
+    - start at the finalized head;
+    - cursor monotonic and immutable rows in the database;
+    - finalized-hash mismatch halts the indexer and pauses a gated poller;
+    - finality regression is not a halt, also with another block at the cursor height, and a load-balanced backend's unconfirmed mismatch is not a halt (`TestIndexerLaggingBackendIsNotAHalt`);
+    - a stored finalized block with another hash halts (`TestIndexerHaltsOnStoredBlockMismatch`);
+    - `Finalized` serves only the verified cursor, before and after a restart and halt, and gates a poller (`TestIndexerFinalizedIsTheVerifiedCursor`);
+    - readers do not wait for a hung tick, which ends at `TickTimeout` (`TestIndexerTickDoesNotBlockReaders`);
+    - logs from a side block, above the head, from another contract or between non-wallets are refused (`TestIndexerRejectsInconsistentLogs`); a range the log backend lacks is not committed (`TestIndexerRefusesRangeTheLogBackendLacks`);
+    - two indexers racing: the loser rolls back with `ErrCursorMoved`, one deposit (`TestIndexerCursorMovedRollsBack`);
+    - range halving on provider limits, and `Behind` when every query fails (`TestIndexerAdaptsRangeAndReportsLag`);
+    - quorum (lagging but agreeing, disagreeing, disagreeing on the cursor block, disagreeing on a stored block);
+    - stall with a fake head and a fake clock, also while the RPC fails;
+    - events and deposits on the simulated chain;
+    - staging reorg with the simulated backend's `Fork`: only the staged blocks above the fork are dropped, and the ledger does not change; staging reads one header per new block and keeps blocks above a lagging latest (`TestIndexerStagingWalksDownAndKeepsAboveLaggingLatest`).
+  - `internal/recon`: block and time windows; zero-value and batched outflows (`TestPlainOutflowsPairing`); posts judged by the cursor block's time during a catch-up, stale runs, offline and with a chain client (`TestPostsJudgedByCursorBlockTime`); canceled, used but not indexed, and expired-before-start posts (`TestPostsBranches`); failed runs recorded and finished runs immutable (`TestRunsAreRecorded`).
+  - `test/e2e`:
+    - real payments through the gateway, indexed and reconciled clean at every stage (`TestReconcileGatewayPaymentsClean`, which also checks `tx_hash`);
+    - each discrepancy injected and detected (`TestReconcileOnchainNoIntent`, `TestReconcilePostedNotOnchain`, `TestReconcileStuckSubmitted`, `TestReconcileAmountMismatch`, `TestReconcileWalletBalanceDrift`, `TestReconcileUnrecordedInflow`).
+  - `internal/config` `TestFromEnvIndexer` (including the range and depth limits); `cmd/gateway` `TestParseWindow` and CLI usage errors.
+
+### Changed
+- Deposits are recorded by the indexer. `spendgate fund` remains for funds that were in the wallet before the indexer's start block. Upgrade note: the first `serve` after upgrading starts the cursor at the current finalized head. Do not also `fund` deposits made after that, unless with the indexer's reference as `-ref` (`chain:{chainId}:0x{tx}:{logIndex}`), which the indexer then skips; the reconciler reports a double count as `wallet_balance_drift`. The README quickstart uses that reference for the faucet deposit.
+- `make db-test` covers `internal/indexer` and `internal/recon`.
+- `docs/threat-model.md`: rows for finality stall and regression (now with the indexer), RPC lies and quorum, reorgs of unfinalized blocks, payments with the agent key outside the gateway, forged posts and deposits, mismatched or unresolved payments, and the source of `tx_hash`.
+
 ## [v0.0.5] - 2026-12-09 — I5: MCP server
 
 I5: thin MCP server over the agent API.
@@ -315,7 +378,8 @@ Code scope of I1 is complete. The upstream draft PR (onchain check of default-as
 ### Verified
 - `x402BatchSettlement` is deployed on Polygon Amoy at `0x4020074e9dF2ce1deE5A9C1b5c3f541D02a10003` (`eth_getCode` non-empty, 2026-12-08).
 
-[Unreleased]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.5...HEAD
+[Unreleased]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.6...HEAD
+[v0.0.6]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.5...v0.0.6
 [v0.0.5]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.4...v0.0.5
 [v0.0.4]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.3...v0.0.4
 [v0.0.3]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.2...v0.0.3

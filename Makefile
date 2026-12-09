@@ -20,7 +20,7 @@ test:
 # RAPID_CHECKS=500 make db-test runs the ledger property test longer.
 DB_PKGS := ./internal/store/... ./internal/agents/... ./internal/intents/... ./internal/ledger/... ./internal/idempotency/... \
 	./internal/signer/... ./internal/finality/... ./internal/recovery/... ./internal/budgets/... ./internal/payments/... \
-	./internal/mandates/... ./internal/admin/... ./cmd/gateway/... ./test/e2e/...
+	./internal/mandates/... ./internal/admin/... ./internal/indexer/... ./internal/recon/... ./cmd/gateway/... ./test/e2e/...
 db-test:
 	SPENDGATE_REQUIRE_DB=1 go test -race -count=1 $(DB_PKGS)
 # Applies the embedded migrations to DATABASE_URL (e.g. after `make up`).

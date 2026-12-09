@@ -304,7 +304,7 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
     - [x] «упал после hold» (`TestGatewayCrashAfterHoldResumes`, `TestGatewayCrashAfterHoldRecoveryVoids`); остальные строки таблицы падений ADR-0004 тоже покрыты (`TestGatewayCrashAfterSignResendsSameSignature`, `TestGatewayCrashAfterSendSettlesOnce`, `TestGatewayPaymentNotDeliveredResends`, `TestGatewayRetryAfterWindowWaitsForFinality`);
     - [x] ADR-0004.
   - Ещё не сделано:
-    - пополнение кошелька в ledger пока ручное (`spendgate fund`), его заменит индексатор И4;
+    - пополнение кошелька в ledger пока ручное (`spendgate fund`), его заменит индексатор И4 (сделано в И4);
     - квота или rate limit на `/v1/fetch` per agent — бюджеты сделаны в И3, rate limit запросов ещё нет;
     - `cancelAuthorization` и состояние `cancelling` откладывались до И3, но и в И3 не сделаны (см. «Ещё не сделано» И3);
     - демо на Amoy с реальной оплатой не прогонялось; проверены только `/healthz`, `eth_chainId` и отказы egress через публичный RPC.
@@ -423,6 +423,42 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
   - по тесту на каждый тип расхождения, включая специально внесённое.
 - **Демо (не блокирует).** Отчёт за сутки на Amoy.
 - **Пост 2.** Финальность и остановки milestones на Polygon PoS, на данных сборщика из И1.
+- **Статус (2026-12-09).**
+  - [x] Индексатор (`internal/indexer`) событий `AuthorizationUsed`, `AuthorizationCanceled`, `Transfer` токенов из allowlist, где кошелёк агента — authorizer, отправитель или получатель.
+    - Только до `finalized`, диапазонами по `INDEXER_MAX_RANGE` блоков.
+    - Одна транзакция на диапазон: события, их блоки, депозиты, `tx_hash` intent и курсор (compare-and-set).
+    - Хэш блока каждого лога сверяется с заголовком той же высоты; лог должен соответствовать запросу (токен, диапазон блоков, топики кошельков), а последний блок диапазона должен быть известен бэкенду логов по hash.
+    - Если провайдер отказывает в `eth_getLogs`, диапазон делится пополам; за тик не больше 20 диапазонов, тик ограничен по времени; `Halted`/`Status`/`Finalized` не ждут тик.
+  - [x] I8:
+    - курсор только растёт, hash на высоте не меняется (триггер `indexer_cursor_monotonic`; строки курсора, финализированные блоки и события не меняются и не удаляются);
+    - на каждом тике сначала finalized ниже курсора → ошибка тика без остановки (отстающий бэкенд), затем hash сохранённого блока курсора сверяется с нодой (расхождение перепроверяется у того же источника); при расхождении индексатор останавливается насовсем до рестарта;
+    - поллер финальности в `serve` берёт голову у индексатора (проверенный блок курсора, `Indexer.Finalized`) и закрыт `Poller.Halted`: post и void только на проверенных блоках, не раньше первой проверки после рестарта и не во время остановки;
+    - курсор должен указывать на финализированный блок (триггер `indexer_cursor_finalized`);
+    - если finalized не растёт `INDEXER_STALL_AFTER` (60 с), в лог идёт `ALERT` и выставляется `Stalled`; если столько же стоит курсор ниже головы — `ALERT indexer behind` и `Behind`; часы внедряются.
+  - [x] Кворум из двух RPC (`RPC_URL_QUORUM`): берётся меньший из двух finalized, hash на этой высоте, hash курсора и hash каждого сохраняемого блока должны совпасть, иначе остановка.
+  - [x] Staging нефинализированных блоков (`INDEXER_STAGING`): проверка `parent_hash`, обход сверху вниз до первого известного блока (один заголовок на новый блок), при реорге удаляются staged-блоки выше точки форка вместе с событиями (каскадом); блоки выше `latest` отстающей ноды не удаляются. В ledger staging не попадает.
+  - [x] Пополнение кошелька теперь записывает индексатор: финализированный `Transfer` на кошелёк агента не от агента → `ledger.Fund` с `external_ref = chain:{chainId}:0x{tx}:{logIndex}`. `spendgate fund` остаётся для средств до стартового блока.
+  - [x] Сверщик (`internal/recon`) по диапазону блоков или окну времени, на одном снимке БД и состоянии токена на hash блока курсора. Расхождения:
+    - `onchain_no_intent` (переводы с нулевой суммой не считаются; в батче учитывается только перевод, парный `AuthorizationUsed`);
+    - `posted_not_onchain` (по времени блока курсора, а не по `updated_at`; авторизация, истёкшая до стартового блока и неиспользованная, тоже сообщается);
+    - `stuck_submitted`;
+    - `amount_mismatch`;
+    - `unrecorded_inflow`;
+    - `wallet_balance_drift`: `balanceOf@cursor ≠ wallet + held − in_transit + posted_ahead`, где два последних слагаемых убирают только разницу во времени. Точное определение в ADR-0006.
+  - [x] Отчёт в JSON и CLI: `spendgate recon run [-from] [-to]` (код выхода 1 при расхождениях или устаревшем курсоре, `RECON_MAX_CURSOR_LAG`), `spendgate recon resolve -id`, `spendgate indexer run [-once]`. Каждый прогон записывается (`running` → `clean`/`discrepancies`/`stale`/`failed`) и после завершения не меняется; транзакция снимка закрывается до вызовов RPC. В `serve` индексатор работает фоном (`INDEXER_ENABLED`, по умолчанию включён).
+  - [x] ADR-0006 (финальность по тегу `finalized`); README, threat model, CHANGELOG.
+  - DoD:
+    - [x] откат нефинализированного staging, ledger не меняется (`TestIndexerStagingReorg`). Вместо `anvil_reorg` — `Fork(parentHash)` simulated backend go-ethereum v1.17.2 (тесты по ADR-0003 идут без anvil);
+    - [x] остановка финализации через фейковый `HeadSource` и фейковые часы (`TestIndexerDetectsFinalityStall`); расхождение hash → остановка (`TestIndexerHaltsOnFinalizedHashMismatch`), кворум (`TestIndexerQuorum`, `TestIndexerQuorumChecksCursor`), монотонность курсора в БД (`TestCursorMonotonicInDatabase`);
+    - [x] по тесту на каждый тип расхождения, со специально внесённым расхождением (`test/e2e` `TestReconcileOnchainNoIntent`, `TestReconcilePostedNotOnchain`, `TestReconcileStuckSubmitted`, `TestReconcileAmountMismatch`, `TestReconcileWalletBalanceDrift`, `TestReconcileUnrecordedInflow`); реальные платежи через gateway сверяются чисто на каждом этапе (`TestReconcileGatewayPaymentsClean`).
+  - Ещё не сделано:
+    - демо: отчёт за сутки на Amoy;
+    - пост 2: черновик-план в `docs/blog/finality-draft.md`, данные `cmd/finality-probe` ещё не собраны;
+    - Prometheus-метрики (отставание finalized, расхождения) — в И7, сейчас лог `ALERT` и `Status()`;
+    - логи читаются только с основного RPC: кворум защищает finalized-голову, курсор и сохраняемые блоки, но не полноту логов;
+    - при смене токенов или добавлении агента с историей блоки ниже курсора не переиндексируются;
+    - баланс проверяется одним `eth_call` на кошелёк, без Multicall3;
+    - `cancelAuthorization` и состояние `cancelling` по-прежнему не реализованы; сверщик уже отличает `AuthorizationCanceled` от `AuthorizationUsed`.
 
 ### R2. Rust hub, урезанный (февраль, недели 1–2)
 - **Предусловия.** R1 готов, ADR-0007 «учёт каналов» написан.

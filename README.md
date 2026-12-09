@@ -20,7 +20,8 @@ The x402 SDK caps a single payment (`SpendControls`). Agents also need daily and
 | I2 | Gateway core: egress proxy, intents, idempotency, ledger hold/post/void, finality poller ([ADR-0004](docs/adr/0004-ledger-hold-post-void-idempotency.md)) | done · [v0.0.3](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.3) |
 | I3 | Policy engine + human-approved mandates, admin API, `spendctl` ([ADR-0005](docs/adr/0005-offchain-policy-vs-onchain-session-keys.md)) | done · [v0.0.4](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.4) |
 | I5 | Thin MCP server (`pay`, `get_budget`, `request_mandate`) for Claude Code and other agents | done · [v0.0.5](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.5) |
-| I4 | Indexer + ledger↔chain reconciliation | next |
+| I4 | Indexer (finalized-only, reorg staging, stall alert, RPC quorum) + ledger↔chain reconciliation ([ADR-0006](docs/adr/0006-finality-via-finalized-tag.md)) | done · [v0.0.6](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.6) |
+| R1 | Rust `batch-settlement` voucher verifier (separate repo) | next |
 
 Changelog: [CHANGELOG.md](CHANGELOG.md) · Full plan: [docs/iterations.md](docs/iterations.md) · Threat model: [docs/threat-model.md](docs/threat-model.md) · ADRs: [docs/adr](docs/adr)
 
@@ -53,8 +54,8 @@ export DATABASE_URL=postgres://spendgate:spendgate@localhost:5432/spendgate?sslm
 export RPC_URL=https://polygon-amoy-bor-rpc.publicnode.com SIGNER_KEY_FILE=$PWD/signer.key
 bin/spendgate migrate
 bin/spendgate agent-create -name research-bot     # prints the agent API key once
-bin/spendgate fund -amount 1000000 -ref <faucet tx hash>   # record the wallet's USDC in the ledger (until the I4 indexer does it)
-bin/spendgate serve                                # 127.0.0.1:8080, poller and recovery job included
+bin/spendgate fund -amount 1000000 -ref chain:80002:<faucet tx hash, 0x…, lower case>:<log index of its Transfer>   # the indexer's own reference: never counted twice
+bin/spendgate serve                                # 127.0.0.1:8080, poller, recovery job and indexer included
 
 curl -s localhost:8080/v1/fetch -H "Authorization: Bearer sgk_..." -H "Idempotency-Key: order-42" \
   -d '{"url":"https://seller.example/paid"}'       # method/headers/body optional
@@ -85,6 +86,7 @@ Settings (`.env.example`):
 - `SIGNER_KEYSTORE_FILE` + `SIGNER_KEYSTORE_PASSWORD_FILE`: use an encrypted keystore instead of a raw key file.
 - `ADMIN_ADDR`: admin API address, default `127.0.0.1:8081` (plain HTTP, must differ from `HTTP_ADDR`).
 - `MANDATE_TTL`: lifetime of a mandate, default `1h`. Expired mandates are expired by the recovery job.
+- `INDEXER_*`, `RPC_URL_QUORUM`, `RECON_*`: see [Indexer and reconciliation](#indexer-and-reconciliation).
 
 ### Policy and mandates
 
@@ -192,6 +194,33 @@ bin/spendgate admin-key-revoke -name ops     # stops working at once; the row st
 bin/spendgate admin-key-create -name ops     # rotation: a revoked name can be given to a new key
 ```
 
+### Indexer and reconciliation
+
+The ledger is checked against the chain by an indexer and a reconciler that follow **finalized** blocks only (the RPC `finalized` tag: Heimdall v2 milestones on Polygon PoS). See [ADR-0006](docs/adr/0006-finality-via-finalized-tag.md).
+
+- **Indexer** (runs inside `spendgate serve`; `INDEXER_ENABLED=false` turns it off; `spendgate indexer run [-once]` runs it alone):
+  - stores the `AuthorizationUsed`, `AuthorizationCanceled` and `Transfer` events of the allowlisted token that involve an agent wallet, up to the finalized head, in ranges of `INDEXER_MAX_RANGE` blocks; events and the cursor commit in one transaction;
+  - records a finalized transfer into an agent wallet as a ledger deposit (`external_ref = chain:{chainId}:0x{tx}:{logIndex}`; `INDEXER_RECORD_DEPOSITS=false` turns it off), and sets `tx_hash` on the intent whose authorization was used;
+  - starts at `INDEXER_START_BLOCK`, or at the finalized head of its first run. Record what the wallet already held with `spendgate fund`. For a deposit that may not be final yet when the indexer starts, use the indexer's reference as `-ref` (`chain:{chainId}:0x{tx}:{logIndex}`): the indexer skips a deposit whose reference is already in the ledger. Otherwise do not also `fund` deposits the indexer records (the reconciler reports the double count as `wallet_balance_drift`);
+  - halves the block range when the provider refuses an `eth_getLogs`, and refuses logs the query did not ask for.
+- **I8.** On every tick the node's block at the cursor height must have the stored hash (on both RPCs with `RPC_URL_QUORUM`). If not, the indexer halts with an `ALERT` log and the finality poller stops settling and voiding until the gateway is restarted after an investigation. In `serve` the poller settles and voids only on the finalized block the indexer last verified, so a few seconds behind the node, and not before the indexer's first check after a start. The database refuses a cursor that moves backwards or changes hash. If the finalized head does not advance for `INDEXER_STALL_AFTER` (default 60s), an `ALERT finalized head stalled` error is logged; nothing settles or voids meanwhile, holds stay held. If the cursor stays below the head for as long (the RPC refuses every log query), `ALERT indexer behind` is logged.
+- **Staging** (`INDEXER_STAGING=true`): blocks above the finalized head (up to `INDEXER_STAGING_DEPTH`) are recorded with their events and `parent_hash` links. A reorg deletes the staged blocks above the fork point. Staging never reaches the ledger.
+- **Reconciler**: `spendgate recon run [-from X] [-to Y]` with block numbers or RFC 3339 times (default: everything up to the indexer cursor; `-no-rpc` skips the balance checks). It prints a JSON report, stores it (`recon_runs`, `recon_discrepancies`; failed runs too) and exits 1 if anything was found, or if the run is `stale`: the indexer cursor block is older than `RECON_MAX_CURSOR_LAG` (default 15m), so recent activity was not checked. `spendgate recon resolve -id N` marks a finding resolved.
+
+| kind | meaning |
+|---|---|
+| `onchain_no_intent` | the agent wallet paid onchain without a signed authorization of a live intent (agent key used outside the gateway), or sent a plain transfer of a non-zero value |
+| `posted_not_onchain` | the ledger posted a payment that has no `AuthorizationUsed` in the finalized chain, once the cursor block is `RECON_POST_GRACE` past the post |
+| `stuck_submitted` | a signed intent is still open past `validBefore + RECON_STUCK_MARGIN` (default 5m) at the finalized block |
+| `amount_mismatch` | the onchain transfer of an intent's authorization moved another amount or token, or paid another address than `pay_to` |
+| `unrecorded_inflow` | tokens arrived in an agent wallet without a ledger deposit |
+| `wallet_balance_drift` | `balanceOf` at the finalized cursor block ≠ ledger wallet + held, after in-flight timing (finalized but not yet posted, posted but not yet indexed) |
+
+```sh
+bin/spendgate indexer run -once
+bin/spendgate recon run -from 2026-12-08T00:00:00Z -to 2026-12-09T00:00:00Z > recon.json || echo "discrepancies, see recon.json"
+```
+
 ### Use with Claude Code
 
 `spendgate-mcp` is a small MCP server over stdio ([official Go SDK](https://github.com/modelcontextprotocol/go-sdk), pinned to v1.9.1). It is a client of the agent API above with **one agent key**. It never holds an admin key, and it decides nothing about money: the gateway does. It has three tools:
@@ -257,7 +286,7 @@ It can still be read by anything that runs as your user, including the agent's o
 
 ### End-to-end payment (offline)
 
-`make e2e` runs `test/e2e`. The gateway tests there add Postgres (docker) and drive `/v1/fetch` end to end: pay, settle at finality, idempotent and concurrent retries, refusals, SSRF, crash recovery and expiry voids, policy limits under 100 concurrent requests, `payTo` rotation, and mandates (approve → pay, price raised after approval → new mandate, reject, expiry) through the admin API. `TestMCPPayThroughGateway` does the same through the MCP tools (in-memory MCP transport): pay, a repeat that does not pay, `get_budget` from held to spent, `approval_required`, failed self-approval, then human approval and payment. The SDK-only test boots an in-process EVM (go-ethereum simulated backend, see [ADR-0003](docs/adr/0003-local-chain-simulated-backend.md)) with an EIP-3009 test token (`"USDC"/"2"`), the SDK facilitator over HTTP, the demo seller and the demo agent. The agent pays 0.01 USDC. The test checks the balances, `authorizationState` and the `AuthorizationUsed`/`Transfer` events. It also checks that a replayed or tampered `PAYMENT-SIGNATURE` is rejected without touching the chain, and that the agent does not sign above its cap or under an unpinned domain. `make contracts` regenerates the token ABI/BIN and Go bindings (needs docker).
+`make e2e` runs `test/e2e`. The gateway tests there add Postgres (docker) and drive `/v1/fetch` end to end: pay, settle at finality, index and reconcile (clean, and each injected discrepancy detected), idempotent and concurrent retries, refusals, SSRF, crash recovery and expiry voids, policy limits under 100 concurrent requests, `payTo` rotation, and mandates (approve → pay, price raised after approval → new mandate, reject, expiry) through the admin API. `TestMCPPayThroughGateway` does the same through the MCP tools (in-memory MCP transport): pay, a repeat that does not pay, `get_budget` from held to spent, `approval_required`, failed self-approval, then human approval and payment. The SDK-only test boots an in-process EVM (go-ethereum simulated backend, see [ADR-0003](docs/adr/0003-local-chain-simulated-backend.md)) with an EIP-3009 test token (`"USDC"/"2"`), the SDK facilitator over HTTP, the demo seller and the demo agent. The agent pays 0.01 USDC. The test checks the balances, `authorizationState` and the `AuthorizationUsed`/`Transfer` events. It also checks that a replayed or tampered `PAYMENT-SIGNATURE` is rejected without touching the chain, and that the agent does not sign above its cap or under an unpinned domain. `make contracts` regenerates the token ABI/BIN and Go bindings (needs docker).
 
 ### Examples against Polygon Amoy
 

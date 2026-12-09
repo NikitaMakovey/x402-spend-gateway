@@ -1,6 +1,6 @@
 // Command gateway runs the x402 spend gateway (spendgate).
 //
-//	spendgate [serve] [-migrate]       agent API, admin API, finality poller, recovery job
+//	spendgate [serve] [-migrate]       agent API, admin API, finality poller, recovery job, indexer
 //	spendgate migrate                  apply the database migrations and exit
 //	spendgate admin-key-create -name N create an admin API key; prints it once
 //	spendgate admin-key-list           list admin keys (names, ids, created, revoked)
@@ -8,6 +8,9 @@
 //	spendgate budgets-reconcile        compare the budget projection with the ledger; exit 1 on drift
 //	spendgate agent-create -name N     register an agent paying from the signer wallet; prints its API key once
 //	spendgate fund -amount A -ref R    record a deposit into the signer wallet in the ledger
+//	spendgate indexer run [-once]      index the finalized chain (also part of serve, INDEXER_ENABLED)
+//	spendgate recon run [-from X] [-to Y]   reconcile the ledger with the indexed chain; JSON report, exit 1 on discrepancies
+//	spendgate recon resolve -id N      mark a discrepancy resolved
 //
 // The agent API (HTTP_ADDR) and the admin API (ADMIN_ADDR, used by
 // cmd/spendctl) are separate listeners.
@@ -132,9 +135,13 @@ func run(args []string, stdout io.Writer, log *slog.Logger) error {
 			return err
 		}
 		return fund(ctx, cfg, *amount, *ref, log)
+	case "indexer":
+		return indexerCommand(ctx, cfg, args, log)
+	case "recon":
+		return reconCommand(ctx, cfg, args, stdout)
 	default:
 		return fmt.Errorf("unknown command %q (serve, migrate, admin-key-create, admin-key-list, admin-key-revoke, "+
-			"budgets-reconcile, agent-create, fund)", cmd)
+			"budgets-reconcile, agent-create, fund, indexer, recon)", cmd)
 	}
 }
 
@@ -192,13 +199,31 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		return err
 	}
 
-	var head finality.Head = finality.FinalizedTag{Client: eth}
-	if cfg.FinalityDepth > 0 {
-		log.Warn("finality: using latest - depth instead of the finalized tag (development only)", "depth", cfg.FinalityDepth)
-		head = finality.LatestMinus{Client: eth, Depth: cfg.FinalityDepth}
-	}
+	head := headSource(cfg, eth, log)
 	poller := &finality.Poller{DB: pool, Head: head, Chain: eth, Network: string(cfg.Network), Interval: cfg.PollInterval, Log: log}
 	rec := &recovery.Job{DB: pool, After: cfg.RecoveryAfter, Idempotency: idem, Log: log}
+	if cfg.Indexer.Enabled {
+		idx, closeQuorum, err := newIndexer(ctx, cfg, pool, eth, log)
+		if err != nil {
+			return err
+		}
+		defer closeQuorum()
+		// I8: the poller settles and voids only on finalized blocks the
+		// indexer has verified (the cursor block: same hash on every RPC,
+		// quorum included), so nothing moves after a restart before the
+		// first check, and nothing while the indexer is halted (the node's
+		// finalized chain differs from the stored one, or the RPC quorum
+		// disagrees).
+		poller.Head = idx
+		poller.Halted = idx.Halted
+		go func() {
+			if err := idx.Run(ctx); err != nil && ctx.Err() == nil {
+				log.Error("ALERT indexer stopped; settlement is paused until it is investigated and restarted", "err", err)
+			}
+		}()
+	} else {
+		log.Warn("indexer disabled (INDEXER_ENABLED=false): no reconciliation data, deposits must be recorded with `spendgate fund`")
+	}
 	go func() { _ = poller.Run(ctx) }()
 	go func() { _ = rec.Run(ctx) }()
 
@@ -354,6 +379,11 @@ func (r *rpcClient) HeaderByNumber(ctx context.Context, n *big.Int) (*types.Head
 func (r *rpcClient) CallContractAtHash(ctx context.Context, msg ethereum.CallMsg, hash common.Hash) ([]byte, error) {
 	out, err := r.c.CallContractAtHash(ctx, msg, hash)
 	return out, redactURL(err, r.url)
+}
+
+func (r *rpcClient) FilterLogs(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
+	logs, err := r.c.FilterLogs(ctx, q)
+	return logs, redactURL(err, r.url)
 }
 
 func (r *rpcClient) ChainID(ctx context.Context) (*big.Int, error) {
