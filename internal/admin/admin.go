@@ -46,6 +46,7 @@ import (
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/agents"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/budgets"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/channels"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/finality"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/mandates"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/policy"
@@ -115,6 +116,7 @@ func (s *Server) Handler() http.Handler {
 	route("PUT /admin/v1/agents/{id}/policy", s.putPolicy)
 	route("GET /admin/v1/agents/{id}/policies", s.policyHistory)
 	route("GET /admin/v1/agents/{id}/budget", s.getBudget)
+	route("GET /admin/v1/agents/{id}/channels", s.listChannels)
 	route("GET /admin/v1/mandates", s.listMandates)
 	route("GET /admin/v1/mandates/{id}", s.getMandate)
 	route("POST /admin/v1/mandates/{id}/approve", s.decide(mandates.StatusApproved))
@@ -357,6 +359,29 @@ func (s *Server) getBudget(w http.ResponseWriter, r *http.Request, _ Key) {
 		return
 	}
 	writeJSON(w, http.StatusOK, sum)
+}
+
+// ChannelList is the body of GET /admin/v1/agents/{id}/channels.
+type ChannelList struct {
+	Channels []channels.View `json:"channels"`
+}
+
+// listChannels lists the agent's batch-settlement channels (ADR-0007).
+func (s *Server) listChannels(w http.ResponseWriter, r *http.Request, _ Key) {
+	a, ok := s.agent(w, r)
+	if !ok {
+		return
+	}
+	list, err := channels.List(r.Context(), s.cfg.DB, a.ID)
+	if err != nil {
+		s.internal(w, "channels", err)
+		return
+	}
+	out := ChannelList{Channels: make([]channels.View, 0, len(list))}
+	for _, c := range list {
+		out.Channels = append(out.Channels, channels.ViewOf(c))
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // MandateView is a mandate as the admin API shows it.

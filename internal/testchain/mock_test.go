@@ -96,6 +96,7 @@ const (
 	transferVRS method = iota
 	transferBytes
 	receiveVRS
+	receiveBytes
 )
 
 // submit builds the call, reads its revert reason with eth_call (empty when
@@ -123,7 +124,9 @@ func (c *Chain) submit(t *testing.T, sender Account, m method, a authz, sig []by
 		tx, err = c.USDC.TransferWithAuthorization(opts, a.from, a.to, a.value, a.validAfter, a.validBefore, a.nonce, sig)
 	case receiveVRS:
 		v, r, s := vrs()
-		tx, err = c.USDC.ReceiveWithAuthorization(opts, a.from, a.to, a.value, a.validAfter, a.validBefore, a.nonce, v, r, s)
+		tx, err = c.USDC.ReceiveWithAuthorization0(opts, a.from, a.to, a.value, a.validAfter, a.validBefore, a.nonce, v, r, s)
+	case receiveBytes:
+		tx, err = c.USDC.ReceiveWithAuthorization(opts, a.from, a.to, a.value, a.validAfter, a.validBefore, a.nonce, sig)
 	}
 	if err != nil {
 		t.Fatalf("build tx: %v", err)
@@ -195,6 +198,21 @@ func TestTransferWithAuthorizationRejections(t *testing.T) {
 		{name: "receive with transfer typehash", method: receiveVRS, want: reasonInvalidSig, signed: func(a *authz) {
 			a.to = c.Facilitator.Address // payee == sender, but signed as TransferWithAuthorization
 		}},
+		// The bytes overload (called by the batch-settlement deposit collector).
+		{name: "receive bytes called by non-payee", method: receiveBytes, want: reasonNotPayee, signed: func(a *authz) {
+			a.primaryType = "ReceiveWithAuthorization"
+		}},
+		{name: "receive bytes with transfer typehash", method: receiveBytes, want: reasonInvalidSig, signed: func(a *authz) {
+			a.to = c.Facilitator.Address
+		}},
+		{name: "receive bytes, 64-byte signature", method: receiveBytes, want: reasonInvalidSig, signed: func(a *authz) {
+			a.to, a.primaryType = c.Facilitator.Address, "ReceiveWithAuthorization"
+		}, sig: func(sig []byte) []byte { return sig[:64] }},
+		{name: "receive bytes, expired", method: receiveBytes, want: reasonExpired, signed: func(a *authz) {
+			head, _ := c.Client.HeaderByNumber(t.Context(), nil)
+			a.to, a.primaryType = c.Facilitator.Address, "ReceiveWithAuthorization"
+			a.validBefore = new(big.Int).SetUint64(head.Time)
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -243,6 +261,8 @@ func TestTransferWithAuthorizationSucceedsOnce(t *testing.T) {
 		{name: "v,r,s", method: transferVRS, sender: func(c *Chain) Account { return c.Facilitator }},
 		{name: "bytes signature", method: transferBytes, sender: func(c *Chain) Account { return c.Facilitator }},
 		{name: "receive by payee", method: receiveVRS, sender: func(c *Chain) Account { return c.Seller },
+			prep: func(_ *Chain, a *authz) { a.primaryType = "ReceiveWithAuthorization" }},
+		{name: "receive bytes by payee", method: receiveBytes, sender: func(c *Chain) Account { return c.Seller },
 			prep: func(_ *Chain, a *authz) { a.primaryType = "ReceiveWithAuthorization" }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

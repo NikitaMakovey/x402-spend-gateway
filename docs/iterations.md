@@ -474,6 +474,36 @@ recon_discrepancies(id, run_id, kind, intent_id null, chain_ref null, details js
   - proptest на рестарт hub между приёмом voucher и claim.
 - **В стретч:** settle, refund, работа на Amoy, upstream crate в x402-rs.
 - **Риски.** Live facilitator на Amoy объявляет только `exact`, поэтому e2e идёт только с нашим hub.
+- **Статус (2026-12-09), Go-часть.**
+  - [x] Gateway выбирает `batch-settlement` из `accepts[]` через официальный SDK-клиент, если это разрешают `BATCH_SETTLEMENT_ENABLED` и `batch_settlement` в политике агента (`prefer`: batch-варианты идут первыми). Путь `exact` не изменился.
+  - [x] Подписант канала: сначала резервирование (депозит или потолок voucher), потом подпись (I3). Весь payload сверяется со строками БД (I10), хранится только добавлением (`intent_payloads`) и при повторе отправляется заново. Одна корректирующая 402 обрабатывается. Lease на канал, при занятом канале `409 channel_busy`.
+  - [x] Миграция `00007`: `channels`, `channel_deposits`, `channel_vouchers`, `intent_payloads`, `channel_events`, проводки deposit/deposit_void/channel_hold/claim/release/refund. Триггеры на монотонность, на подпись только в пределах потолка и для `authorized`, на согласованность канала и ledger при COMMIT, на проекцию бюджета и `escrow_max`.
+  - [x] Hold на прирост потолка voucher, а не на заявленный продавцом charge. Claim проводится escrow→expense только по финализированному `Claimed`, refund и withdraw возвращают escrow в кошелёк.
+  - [x] Отдельный лимит `escrow_max`, отдельно от `daily_max`. Также `max_withdraw_delay_s` и `max_channels_per_origin`.
+  - [x] Indexer: 6 событий контракта по каналам агентов, в той же транзакции диапазона. Поллер аннулирует просроченные неиспользованные депозиты, recovery — batch-intent без подписанного voucher.
+  - [x] Recon: `channel_overclaim`, `channel_balance_drift`, `channel_unknown_deposit`; депозитные авторизации сверяются; `budgets-reconcile` учитывает каналы.
+  - [x] Проверка кода контракта и collector при старте (`BATCH_SETTLEMENT_VERIFY_CODE`). Admin `GET /admin/v1/agents/{id}/channels`, `spendctl channels`.
+  - [x] Тесты:
+    - официальный контракт (артефакты solc 0.8.28 в `test/contracts/batch-settlement`) на simulated backend с SDK seller, facilitator и channel manager;
+    - e2e `TestBatchSettlementChannelThroughGateway`: deposit, vouchers, claim и settle, recon чистый, overclaim ловится;
+    - `TestBatchSettlementChoiceFollowsPolicy`;
+    - `rapid`-модель инвариантов учёта каналов (`TestChannelAccountingModel`);
+    - race-тест каналов и `exact` против одного дневного лимита;
+    - триггеры (`TestChannelGuards`), таблицы requirements и policy.
+  - [x] Rust hub (`x402-batch-settlement-hub` в x402-batch-settlement-rs): seller и facilitator, high-water mark в Postgres, claim одной транзакцией, restart-safe.
+  - [x] Сквозной e2e `make e2e-batch` (`deploy/e2e-batch`, `test/e2ebatch`): anvil с официальным контрактом по каноническим адресам, Postgres, hub в docker, gateway в процессе теста.
+    - DoD `TestBatch1000VouchersOneClaim`: 1000 платных запросов, рестарт hub после 500-го, ровно 1 claim tx. Expense gateway = claimed hub = дельта `totalClaimed` onchain = 10 USDC; `claimed ≤ signed_ceiling`; ledger сходится с цепочкой; recon чистый.
+    - `TestBatchCorrective402`: корректирующая 402 `cumulative_amount_mismatch` на настоящем продавце.
+    - `TestHubAsFacilitatorForGoServer`: hub как facilitator для Go SDK resource server, claim и settle идут через `/settle`.
+  - [x] Исправления по ревью R2 (деньги, протокол, инженерия), с регрессионными тестами:
+    - gateway: корректирующая 402 не может оплатить intent дважды (`ErrOvercharge` в `ReserveVoucher` и проверка Σ `channel_hold` на intent в триггере; ответ `502 intent_resolved`); `VoidIntent` не аннулирует intent с уже отправленным payload; депозит без `deposit_amount` = `max(минимум, 5 × amount)`, `extra.minDeposit` продавца его не раздувает; поллер всегда аннулирует просроченные депозиты; проверка кода контракта сравнивает весь runtime с immutables для нашей сети, нечитаемый код даёт `ALERT`; новые CHECK в `00007` добавляются `NOT VALID`;
+    - hub: один канал (вывод финализирован) больше не блокирует пакет claim — строки симулируются по одной и пропускаются; во время timed withdrawal hub принимает vouchers только до `max(balance − amount, totalClaimed)` и докламывает канал на каждом проходе watcher; mined-транзакции доводятся до `finalized`, после reorg отправляются заново; `/verify` и `/settle` только с `HUB_FACILITATOR_TOKEN`; `settle` без суммы не шлёт транзакцию (`…_nothing_to_settle`); повтор deposit после `settlement_pending` возвращает сохранённую транзакцию; паника на `withdrawDelay ≥ 2^40` устранена; `HUB_MIN_DEPOSIT < HUB_PRICE` и `HUB_SETTLE_AFTER_CLAIM=true` отклоняются при старте; проверка кода с immutables; `x402-hub healthcheck`, образы по digest, повтор подключения к Postgres.
+  - Ещё не сделано:
+    - MCP-представление каналов;
+    - автоматический withdraw (initiate/finalize) и refund по запросу;
+    - `channel_overcharge` (заявленный charge выше потолка) пока не проверяется recon;
+    - CI-джоба `e2e-batch` зависит от тега `v0.0.2` в x402-batch-settlement-rs;
+    - hub: reverted-транзакция после reorg не отслеживается; запросы, обслуженные под депозит, который ушёл в reorg, оплачиваются только если повторно отправленный депозит снова смайнится (окно ERC-3009 ещё действует); проверка reorg есть только на FakeChain, не на anvil.
 
 ### И7. Наблюдаемость, нагрузка, threat model (февраль, неделя 3)
 - **Состав:**

@@ -71,6 +71,13 @@ const (
 	KindHold Kind = "hold"
 	KindPost Kind = "post"
 	KindVoid Kind = "void"
+	// Batch-settlement channel kinds (ADR-0007, channel.go).
+	KindDeposit        Kind = "deposit"
+	KindDepositVoid    Kind = "deposit_void"
+	KindChannelHold    Kind = "channel_hold"
+	KindChannelClaim   Kind = "channel_claim"
+	KindChannelRelease Kind = "channel_release"
+	KindChannelRefund  Kind = "channel_refund"
 )
 
 // EquityFunding is the contra account of external deposits into wallets.

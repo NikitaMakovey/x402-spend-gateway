@@ -224,7 +224,8 @@ func (d Drift) String() string {
 
 // reconcileSQL recomputes spent and held from the ledger for every intent
 // with a budget period: held is the amount of a hold that is neither posted
-// nor voided, spent the amount of a post. It returns every (agent, day) and
+// nor voided, spent the amount of a post; and for every channel period:
+// held is holds minus claims and releases, spent the claims. It returns every (agent, day) and
 // (agent, day, origin) where the projection differs.
 const reconcileSQL = `
 WITH per_intent AS (
@@ -237,11 +238,26 @@ WITH per_intent AS (
     LEFT JOIN ledger_transactions r ON r.intent_id = i.id AND r.kind IN ('post', 'void')
     WHERE i.period_start IS NOT NULL AND ($1::uuid IS NULL OR i.agent_id = $1)
 ),
+per_channel AS (
+    -- Batch-settlement channels (ADR-0007): holds per period, claims move
+    -- held to spent, releases drop held.
+    SELECT c.agent_id, l.period_start, c.origin,
+           CASE l.kind WHEN 'channel_claim' THEN l.amount ELSE 0 END AS spent,
+           CASE l.kind WHEN 'channel_hold' THEN l.amount ELSE -l.amount END AS held
+    FROM ledger_transactions l JOIN channels c ON c.id = l.channel_id
+    WHERE l.kind IN ('channel_hold', 'channel_claim', 'channel_release')
+      AND ($1::uuid IS NULL OR c.agent_id = $1)
+),
 ledger_origin AS (
-    SELECT agent_id, period_start, origin,
-           coalesce(sum(resolved_amount) FILTER (WHERE resolution = 'post'), 0) AS spent,
-           coalesce(sum(hold_amount) FILTER (WHERE resolution IS NULL), 0) AS held
-    FROM per_intent GROUP BY agent_id, period_start, origin
+    SELECT agent_id, period_start, origin, sum(spent) AS spent, sum(held) AS held FROM (
+        SELECT agent_id, period_start, origin,
+               coalesce(sum(resolved_amount) FILTER (WHERE resolution = 'post'), 0) AS spent,
+               coalesce(sum(hold_amount) FILTER (WHERE resolution IS NULL), 0) AS held
+        FROM per_intent GROUP BY agent_id, period_start, origin
+        UNION ALL
+        SELECT agent_id, period_start, origin, sum(spent), sum(held)
+        FROM per_channel GROUP BY agent_id, period_start, origin
+    ) u GROUP BY agent_id, period_start, origin
 ),
 ledger_day AS (
     SELECT agent_id, period_start, sum(spent) AS spent, sum(held) AS held

@@ -23,6 +23,7 @@ import (
 	"github.com/x402-foundation/x402/go/v2/types"
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/budgets"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/channels"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/intents"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/mandates"
@@ -90,7 +91,9 @@ const (
 type Reservation struct {
 	Outcome       Outcome
 	Intent        intents.Intent
-	Authorization intents.Authorization // OutcomeAuthorized only
+	Authorization intents.Authorization // OutcomeAuthorized only, `exact`
+	// Channel is the channel of an authorized batch-settlement intent.
+	Channel       *channels.Channel
 	Choice        requirements.Choice
 	PolicyVersion int
 	// Mandate is the pending mandate (OutcomeApprovalRequired), the mandate
@@ -217,7 +220,15 @@ func Reserve(ctx context.Context, tx pgx.Tx, r ReserveRequest) (Reservation, err
 		pick  *candidate
 		first *DeniedError
 	)
-	for _, c := range r.Choices {
+	for _, c := range order(rules, r.Choices) {
+		if c.IsBatch() {
+			if d := batchAllowed(rules, c); d != nil {
+				if first == nil {
+					first = d
+				}
+				continue
+			}
+		}
 		d := policy.Evaluate(rules, policy.Payment{
 			URL:         r.URL,
 			ResourceURL: resourceURL(r.Resource),
@@ -335,6 +346,9 @@ func Reserve(ctx context.Context, tx pgx.Tx, r ReserveRequest) (Reservation, err
 // authorize places the hold, records the nonce and window and the accepted
 // requirement for an intent already in authorized.
 func authorize(ctx context.Context, tx pgx.Tx, r ReserveRequest, in intents.Intent, pick *candidate, res Reservation) (Reservation, error) {
+	if pick.choice.IsBatch() {
+		return authorizeBatch(ctx, tx, r, in, pick, res)
+	}
 	if _, err := ledger.Hold(ctx, tx, ledger.HoldRequest{
 		IntentID: in.ID,
 		AgentID:  r.AgentID,

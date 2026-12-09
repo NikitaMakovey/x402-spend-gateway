@@ -38,8 +38,12 @@ import (
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/config"
 )
 
-// SchemeExact is the only scheme the gateway pays (I2).
+// SchemeExact is the EIP-3009 one-shot scheme.
 const SchemeExact = "exact"
+
+// SchemeBatch is the batch-settlement (payment channel) scheme, paid only
+// when Policy.BatchSettlement is set (ADR-0007, batch.go).
+const SchemeBatch = "batch-settlement"
 
 // Defaults for Policy.
 const (
@@ -60,6 +64,9 @@ type Policy struct {
 	// MinTimeout refuses requirements with a shorter maxTimeoutSeconds. Zero
 	// means DefaultMinTimeout.
 	MinTimeout time.Duration
+	// BatchSettlement accepts `batch-settlement` requirements
+	// (BATCH_SETTLEMENT_ENABLED); the agent's policy must allow them too.
+	BatchSettlement bool
 }
 
 // Choice is an accepted requirement with its parsed terms.
@@ -76,6 +83,9 @@ type Choice struct {
 	// Window. It is min(policy MaxTimeout, requirement maxTimeoutSeconds),
 	// which after the MaxTimeout check is the requirement's own timeout.
 	Window time.Duration
+	// Batch holds the batch-settlement terms (Requirement.Scheme ==
+	// SchemeBatch); nil for `exact`.
+	Batch *BatchTerms
 }
 
 // Rejection explains why accepts[Index] was refused.
@@ -107,8 +117,11 @@ func (p Policy) Acceptable(accepts []types.PaymentRequirements) ([]Choice, []Rej
 
 // Check validates one requirement.
 func (p Policy) Check(r types.PaymentRequirements) (Choice, error) {
+	if r.Scheme == SchemeBatch && p.BatchSettlement {
+		return p.checkBatch(r)
+	}
 	if r.Scheme != SchemeExact {
-		return Choice{}, fmt.Errorf("scheme %q is not supported (only %q)", r.Scheme, SchemeExact)
+		return Choice{}, fmt.Errorf("scheme %q is not supported (only %q)", r.Scheme, p.schemes())
 	}
 	asset, err := checkAssetAndDomain(p.Allowlist, r.Network, r.Asset, r.Extra)
 	if err != nil {

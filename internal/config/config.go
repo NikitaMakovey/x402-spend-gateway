@@ -110,6 +110,27 @@ type Config struct {
 	// ReconMaxCursorLag: a run whose indexer cursor block is older than this
 	// (by wall clock) is stale, not clean (RECON_MAX_CURSOR_LAG, default 15m).
 	ReconMaxCursorLag time.Duration
+	// Batch-settlement channels (ADR-0007).
+	Batch BatchConfig
+}
+
+// BatchConfig configures batch-settlement payments.
+type BatchConfig struct {
+	// Enabled accepts batch-settlement requirements at all
+	// (BATCH_SETTLEMENT_ENABLED, default false); each agent's policy must
+	// also enable them. It needs the indexer: deposits, claims and refunds
+	// reach the ledger only from finalized contract events.
+	Enabled bool
+	// VerifyCode compares the contract and collector runtime code at the
+	// canonical addresses with the pinned build at startup and refuses to
+	// serve channel payments on a mismatch (BATCH_SETTLEMENT_VERIFY_CODE,
+	// default true).
+	VerifyCode bool
+	// LeaseTimeout bounds one payment on a channel (CHANNEL_LEASE_TIMEOUT,
+	// default 60s); LeaseWait is how long a payment waits for a busy channel
+	// (CHANNEL_LEASE_WAIT, default 2s).
+	LeaseTimeout time.Duration
+	LeaseWait    time.Duration
 }
 
 // Upper bounds of the indexer's block counts.
@@ -189,6 +210,9 @@ func FromEnv() (Config, error) {
 		}
 	}
 	if err := c.readIndexer(); err != nil {
+		return Config{}, err
+	}
+	if err := c.readBatch(); err != nil {
 		return Config{}, err
 	}
 	if c.SignerKeyFile != "" && c.SignerKeystoreFile != "" {
@@ -414,4 +438,28 @@ func wildcard(h string) bool {
 	}
 	ip := net.ParseIP(h)
 	return ip != nil && ip.IsUnspecified()
+}
+
+func (c *Config) readBatch() error {
+	var err error
+	b := &c.Batch
+	if b.Enabled, err = getbool("BATCH_SETTLEMENT_ENABLED"); err != nil {
+		return err
+	}
+	if b.VerifyCode, err = getboolDefault("BATCH_SETTLEMENT_VERIFY_CODE", true); err != nil {
+		return err
+	}
+	if b.LeaseTimeout, err = getduration("CHANNEL_LEASE_TIMEOUT", time.Minute); err != nil {
+		return err
+	}
+	if b.LeaseWait, err = getduration("CHANNEL_LEASE_WAIT", 2*time.Second); err != nil {
+		return err
+	}
+	if b.Enabled && !c.Indexer.Enabled {
+		return errors.New("config: BATCH_SETTLEMENT_ENABLED needs INDEXER_ENABLED (channel money reaches the ledger from contract events)")
+	}
+	if b.LeaseTimeout <= 0 || b.LeaseWait < 0 || b.LeaseWait > b.LeaseTimeout {
+		return errors.New("config: CHANNEL_LEASE_TIMEOUT must be positive and CHANNEL_LEASE_WAIT between 0 and it")
+	}
+	return nil
 }

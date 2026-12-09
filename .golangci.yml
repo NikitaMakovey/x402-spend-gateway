@@ -1,4 +1,8 @@
 version: "2"
+run:
+  # Lint the cross-repo e2e harness too (test/e2ebatch is behind this tag).
+  build-tags:
+    - e2ebatch
 linters:
   enable:
     - errcheck

@@ -182,14 +182,21 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		Allowlist: allow,
 		MaxWindow: cfg.MaxTimeout,
 	}
+	batch, err := batchEnabled(ctx, cfg, eth, log)
+	if err != nil {
+		return err
+	}
 	gw, err := gateway.New(gateway.Config{
 		DB:          pool,
 		Egress:      egress.New(egress.Options{Ports: cfg.EgressPorts}),
-		Policy:      requirements.Policy{Allowlist: allow, MaxTimeout: cfg.MaxTimeout},
+		Policy:      requirements.Policy{Allowlist: allow, MaxTimeout: cfg.MaxTimeout, BatchSettlement: batch},
 		Signer:      signers,
 		Idempotency: idem,
 		MandateTTL:  cfg.MandateTTL,
 		Log:         log,
+		Batch: gateway.BatchConfig{
+			LeaseTimeout: cfg.Batch.LeaseTimeout, LeaseWait: cfg.Batch.LeaseWait, Reader: latestReader{eth},
+		},
 	})
 	if err != nil {
 		return err
@@ -200,7 +207,12 @@ func serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}
 
 	head := headSource(cfg, eth, log)
-	poller := &finality.Poller{DB: pool, Head: head, Chain: eth, Network: string(cfg.Network), Interval: cfg.PollInterval, Log: log}
+	// Deposits always: deposit authorizations signed while batch settlement
+	// was on keep expiring after it is turned off (or its code check
+	// fails), and must be voided back to the wallet (a no-op without
+	// channel deposits).
+	poller := &finality.Poller{DB: pool, Head: head, Chain: eth, Network: string(cfg.Network), Interval: cfg.PollInterval, Log: log,
+		Deposits: true}
 	rec := &recovery.Job{DB: pool, After: cfg.RecoveryAfter, Idempotency: idem, Log: log}
 	if cfg.Indexer.Enabled {
 		idx, closeQuorum, err := newIndexer(ctx, cfg, pool, eth, log)
@@ -384,6 +396,16 @@ func (r *rpcClient) CallContractAtHash(ctx context.Context, msg ethereum.CallMsg
 func (r *rpcClient) FilterLogs(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
 	logs, err := r.c.FilterLogs(ctx, q)
 	return logs, redactURL(err, r.url)
+}
+
+func (r *rpcClient) CallContract(ctx context.Context, msg ethereum.CallMsg, n *big.Int) ([]byte, error) {
+	out, err := r.c.CallContract(ctx, msg, n)
+	return out, redactURL(err, r.url)
+}
+
+func (r *rpcClient) CodeAt(ctx context.Context, a common.Address, n *big.Int) ([]byte, error) {
+	out, err := r.c.CodeAt(ctx, a, n)
+	return out, redactURL(err, r.url)
 }
 
 func (r *rpcClient) ChainID(ctx context.Context) (*big.Int, error) {

@@ -69,6 +69,7 @@ import (
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/agents"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/budgets"
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/channels"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/egress"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/finality"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/idempotency"
@@ -155,6 +156,9 @@ type Config struct {
 	Log             *slog.Logger
 	MaxRequestBytes int64
 	TestHooks       Hooks
+	// Batch configures batch-settlement payments; they are offered only
+	// when Policy.BatchSettlement is set.
+	Batch BatchConfig
 }
 
 // Server serves the agent API.
@@ -523,6 +527,9 @@ func (x *exchange) payFor(out *egress.Response, resume uuid.UUID) idempotency.Re
 			return crashed(err)
 		}
 	}
+	if res.Channel != nil {
+		return x.payBatch(res.Intent, *res.Channel)
+	}
 	return x.pay(intentID)
 }
 
@@ -550,6 +557,9 @@ func (x *exchange) resume() idempotency.Response {
 	case intents.StateAuthorized, intents.StateSubmitted:
 	default:
 		return x.complete(resolved(in))
+	}
+	if in.Scheme == channels.SchemeBatch {
+		return x.resumeBatch(in)
 	}
 	auth, err := intents.GetAuthorization(x.ctx, x.s.cfg.DB, id)
 	if err != nil {

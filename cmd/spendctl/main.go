@@ -8,6 +8,7 @@
 //	spendctl policy get -agent AGENT
 //	spendctl policy history -agent AGENT
 //	spendctl budget -agent AGENT [-date YYYY-MM-DD]
+//	spendctl channels -agent AGENT
 //	spendctl mandates list [-status pending] [-agent AGENT]
 //	spendctl mandates get -id MANDATE
 //	spendctl mandates approve -id MANDATE [-note TEXT]
@@ -51,6 +52,7 @@ commands:
   policy get -agent AGENT
   policy history -agent AGENT
   budget -agent AGENT [-date YYYY-MM-DD]
+  channels -agent AGENT
   mandates list [-status pending|approved|rejected|expired|superseded] [-agent AGENT]
   mandates get -id MANDATE
   mandates approve -id MANDATE [-note TEXT]
@@ -162,6 +164,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 			}
 		}
 		out, err = c.Budget(ctx, u, day)
+	case "channels":
+		var u uuid.UUID
+		if u, err = parseID("-agent", *agent); err == nil {
+			out, err = c.Channels(ctx, u)
+		}
 	case "mandates list":
 		var u uuid.UUID
 		if *agent != "" {

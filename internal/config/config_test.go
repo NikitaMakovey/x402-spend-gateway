@@ -215,3 +215,55 @@ func TestFromEnvIndexer(t *testing.T) {
 		})
 	}
 }
+
+func TestFromEnvBatch(t *testing.T) {
+	for _, k := range []string{"BATCH_SETTLEMENT_ENABLED", "BATCH_SETTLEMENT_VERIFY_CODE", "CHANNEL_LEASE_TIMEOUT",
+		"CHANNEL_LEASE_WAIT", "INDEXER_ENABLED", "NETWORK", "AMOY_RPC", "RPC_URL"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("AMOY_RPC", "https://amoy.example")
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Batch.Enabled || !c.Batch.VerifyCode || c.Batch.LeaseTimeout != time.Minute || c.Batch.LeaseWait != 2*time.Second {
+		t.Fatalf("batch defaults = %+v", c.Batch)
+	}
+
+	// Channel money reaches the ledger from contract events only.
+	t.Setenv("BATCH_SETTLEMENT_ENABLED", "true")
+	t.Setenv("INDEXER_ENABLED", "false")
+	if _, err := FromEnv(); err == nil {
+		t.Fatal("BATCH_SETTLEMENT_ENABLED without INDEXER_ENABLED was accepted")
+	}
+	t.Setenv("INDEXER_ENABLED", "true")
+	t.Setenv("BATCH_SETTLEMENT_VERIFY_CODE", "false")
+	t.Setenv("CHANNEL_LEASE_TIMEOUT", "90s")
+	t.Setenv("CHANNEL_LEASE_WAIT", "5s")
+	if c, err = FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Batch.Enabled || c.Batch.VerifyCode || c.Batch.LeaseTimeout != 90*time.Second || c.Batch.LeaseWait != 5*time.Second {
+		t.Fatalf("batch = %+v", c.Batch)
+	}
+
+	for _, tc := range []struct{ timeout, wait string }{
+		{"0s", "1s"},     // no timeout
+		{"10s", "-1s"},   // negative wait
+		{"10s", "11s"},   // waits longer than a payment may take
+		{"nope", "1s"},   // not a duration
+		{"10s", "never"}, // not a duration
+	} {
+		t.Setenv("CHANNEL_LEASE_TIMEOUT", tc.timeout)
+		t.Setenv("CHANNEL_LEASE_WAIT", tc.wait)
+		if _, err := FromEnv(); err == nil {
+			t.Errorf("CHANNEL_LEASE_TIMEOUT=%s CHANNEL_LEASE_WAIT=%s accepted", tc.timeout, tc.wait)
+		}
+	}
+	t.Setenv("CHANNEL_LEASE_TIMEOUT", "")
+	t.Setenv("CHANNEL_LEASE_WAIT", "")
+	t.Setenv("BATCH_SETTLEMENT_ENABLED", "maybe")
+	if _, err := FromEnv(); err == nil {
+		t.Error("BATCH_SETTLEMENT_ENABLED=maybe accepted")
+	}
+}

@@ -5,9 +5,10 @@ pragma solidity 0.8.28;
 /// @notice Test-only ERC-20 with EIP-3009 (transfer/receive/cancel with authorization).
 /// Mirrors the parts of Circle FiatToken v2.2 that the x402 Go SDK `exact` facilitator
 /// calls: both `transferWithAuthorization` overloads (v,r,s and bytes signature),
-/// `authorizationState`, `name()`/`version()`, `balanceOf`. `receiveWithAuthorization`
-/// and `cancelAuthorization` exist only in their v,r,s form (FiatToken v2.2 also has
-/// `bytes signature` overloads; the SDK does not call them). Revert strings keep the
+/// `authorizationState`, `name()`/`version()`, `balanceOf`; both `receiveWithAuthorization`
+/// overloads (the batch-settlement ERC3009DepositCollector calls the bytes form).
+/// `cancelAuthorization` exists only in its v,r,s form (FiatToken v2.2 also has a
+/// `bytes signature` overload; the SDK does not call it). Revert strings keep the
 /// FiatToken substrings the SDK maps to error codes ("authorization is used",
 /// "invalid signature", "transfer amount exceeds balance", ...).
 /// NOT FOR PRODUCTION: `mint` is owner-only but there is no other access control.
@@ -134,6 +135,23 @@ contract MockUSDC3009 {
         require(to == msg.sender, "FiatTokenV2: caller must be the payee");
         _transferWithAuthorization(
             RECEIVE_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce, abi.encodePacked(r, s, v)
+        );
+    }
+
+    /// @dev The bytes-signature overload of FiatToken v2.2. The batch-settlement
+    /// ERC3009DepositCollector calls this form (ADR-0007).
+    function receiveWithAuthorization(
+        address from,
+        address to,
+        uint256 value,
+        uint256 validAfter,
+        uint256 validBefore,
+        bytes32 nonce,
+        bytes memory signature
+    ) external {
+        require(to == msg.sender, "FiatTokenV2: caller must be the payee");
+        _transferWithAuthorization(
+            RECEIVE_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce, signature
         );
     }
 

@@ -71,6 +71,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/x402-foundation/x402/go/v2/mechanisms/evm"
 
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/channels"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/finality"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/indexer"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
@@ -89,6 +90,10 @@ const (
 	KindAmountMismatch     Kind = "amount_mismatch"
 	KindWalletBalanceDrift Kind = "wallet_balance_drift"
 	KindUnrecordedInflow   Kind = "unrecorded_inflow"
+	// Batch-settlement channels (ADR-0007).
+	KindChannelOverclaim      Kind = "channel_overclaim"
+	KindChannelBalanceDrift   Kind = "channel_balance_drift"
+	KindChannelUnknownDeposit Kind = "channel_unknown_deposit"
 )
 
 // Defaults.
@@ -227,7 +232,8 @@ func (r *Reconciler) Run(ctx context.Context, w Window) (Report, error) {
 
 func (r *Reconciler) run(ctx context.Context, w Window, chainID *big.Int, rep *Report) error {
 	s := &snapshot{r: r, chainID: chainID, rep: rep,
-		inTransit: map[walletKey]*big.Int{}, postedAhead: map[walletKey]*big.Int{}}
+		inTransit: map[walletKey]*big.Int{}, postedAhead: map[walletKey]*big.Int{},
+		pendingDeposits: map[walletKey]*big.Int{}}
 	err := pgx.BeginTxFunc(ctx, r.DB, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		c, ok, err := indexer.LoadCursor(ctx, tx, chainID)
 		if err != nil {
@@ -252,6 +258,9 @@ func (r *Reconciler) run(ctx context.Context, w Window, chainID *big.Int, rep *R
 	if err := s.judgeBalances(ctx); err != nil {
 		return err
 	}
+	if err := s.judgeChannels(ctx); err != nil {
+		return err
+	}
 	rep.CursorLag = r.now().Unix() - s.cursorT
 	rep.Stale = rep.CursorLag > int64(r.maxCursorLag()/time.Second)
 	return r.finish(ctx, rep)
@@ -269,8 +278,12 @@ type snapshot struct {
 	// Read from the snapshot, judged against the chain afterwards.
 	posts    []post
 	balances []ledgerBalance
+	channels []channelRow
 	// Drift adjustments per (agent, token).
 	inTransit, postedAhead map[walletKey]*big.Int
+	// pendingDeposits: channel deposits reserved in the ledger (no longer
+	// available) whose authorization is not used at the cursor.
+	pendingDeposits map[walletKey]*big.Int
 }
 
 type walletKey struct {
@@ -293,7 +306,7 @@ func (s *snapshot) read(ctx context.Context, w Window) error {
 		return err
 	}
 	for _, check := range []func(context.Context) error{
-		s.authorizations, s.plainOutflows, s.inflows, s.readPosts, s.stuck, s.readBalances,
+		s.authorizations, s.plainOutflows, s.inflows, s.readPosts, s.stuck, s.readBalances, s.readChannels,
 	} {
 		if err := check(ctx); err != nil {
 			return err
@@ -360,8 +373,9 @@ func (s *snapshot) authorizations(ctx context.Context) error {
 		       i.id, i.agent_id, i.amount, i.pay_to, i.asset, i.state, a.signature IS NOT NULL,
 		       EXISTS (SELECT 1 FROM ledger_transactions l WHERE l.intent_id = i.id AND l.kind = 'hold')
 		         AND NOT EXISTS (SELECT 1 FROM ledger_transactions l WHERE l.intent_id = i.id AND l.kind IN ('post', 'void')),
-		       t.log_index, t.to_addr, t.value
+		       t.log_index, t.to_addr, t.value, d.id IS NOT NULL, d.amount, d.collector
 		FROM chain_events u
+		LEFT JOIN channel_deposits d ON d.from_addr = u.authorizer AND d.nonce = u.nonce AND d.signature IS NOT NULL
 		LEFT JOIN authorizations a ON a.from_addr = u.authorizer AND a.nonce = u.nonce
 		LEFT JOIN payment_intents i ON i.id = a.intent_id AND i.network = $3
 		LEFT JOIN LATERAL (
@@ -386,9 +400,12 @@ func (s *snapshot) authorizations(ctx context.Context) error {
 			state                            pgtype.Text
 			signed, openHold                 pgtype.Bool
 			tLog                             pgtype.Int8
+			isDeposit                        bool
+			depAmount                        pgtype.Numeric
+			collector                        []byte
 		)
 		if err := rows.Scan(&txHash, &logIndex, &block, &token, &authorizer, &nonce, &intentID, &agentID, &amount,
-			&payTo, &asset, &state, &signed, &openHold, &tLog, &to, &value); err != nil {
+			&payTo, &asset, &state, &signed, &openHold, &tLog, &to, &value, &isDeposit, &depAmount, &collector); err != nil {
 			return fmt.Errorf("recon: authorization events: %w", err)
 		}
 		var transferValue *big.Int
@@ -413,6 +430,20 @@ func (s *snapshot) authorizations(ctx context.Context) error {
 		}
 		if transferValue != nil {
 			details["transfer_to"], details["transfer_value"] = addrOf(to), transferValue.String()
+		}
+		if isDeposit {
+			// A channel deposit (ADR-0007): the collector receives the
+			// reserved amount.
+			want, err := store.BigInt(depAmount)
+			if err != nil {
+				return err
+			}
+			if transferValue == nil || transferValue.Cmp(want) != 0 || common.BytesToAddress(to) != common.BytesToAddress(collector) {
+				details["mismatch"] = "channel deposit"
+				details["deposit_amount"], details["deposit_collector"] = want.String(), addrOf(collector)
+				s.add(Discrepancy{Kind: KindAmountMismatch, ChainRef: ref, Details: details})
+			}
+			continue
 		}
 		if !intentID.Valid || !signed.Bool {
 			details["reason"] = "no signed authorization of an intent on this network has this (from, nonce)"
@@ -513,8 +544,12 @@ func (s *snapshot) inflows(ctx context.Context) error {
 		FROM chain_events t JOIN agents ag ON ag.wallet_address = t.to_addr
 		WHERE t.chain_id = $1 AND t.kind = 'transfer' AND t.block_number BETWEEN $2 AND $3
 		  AND t.from_addr <> t.to_addr AND t.value > 0
+		  -- Channel refunds and withdrawals are booked as channel_refund
+		  -- (checked against the contract by channelsDB/judgeChannels).
+		  AND t.from_addr NOT IN ($4, $5)
 		ORDER BY t.block_number, t.log_index`,
-		s.chainID.Int64(), int64(s.rep.FromBlock), int64(s.rep.ToBlock)) // #nosec G115
+		s.chainID.Int64(), int64(s.rep.FromBlock), int64(s.rep.ToBlock), // #nosec G115
+		channels.ContractAddress.Bytes(), channels.CollectorAddress.Bytes())
 	if err != nil {
 		return fmt.Errorf("recon: inflows: %w", err)
 	}
@@ -796,6 +831,7 @@ func (s *snapshot) judgeBalances(ctx context.Context) error {
 		expected := new(big.Int).Add(r.avail, r.held)
 		expected.Sub(expected, orZero(s.inTransit[k]))
 		expected.Add(expected, orZero(s.postedAhead[k]))
+		expected.Add(expected, orZero(s.pendingDeposits[k]))
 		if onchain.Cmp(expected) == 0 {
 			continue
 		}
@@ -805,7 +841,8 @@ func (s *snapshot) judgeBalances(ctx context.Context) error {
 				"agent_id": r.agent.String(), "wallet": r.wallet.Hex(), "token": r.token.Hex(),
 				"onchain": onchain.String(), "ledger_wallet": r.avail.String(), "ledger_held": r.held.String(),
 				"in_transit": orZero(s.inTransit[k]).String(), "posted_ahead": orZero(s.postedAhead[k]).String(),
-				"expected": expected.String(), "drift": new(big.Int).Sub(onchain, expected).String(),
+				"pending_channel_deposits": orZero(s.pendingDeposits[k]).String(),
+				"expected":                 expected.String(), "drift": new(big.Int).Sub(onchain, expected).String(),
 				"cursor_block": s.cursor.Number,
 			}})
 	}

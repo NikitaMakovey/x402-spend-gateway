@@ -96,6 +96,12 @@ func (j *Job) Tick(ctx context.Context) (int, error) {
 	if err != nil && ctx.Err() != nil {
 		return voided, err
 	}
+	n, berr := j.voidStaleBatch(ctx)
+	voided += n
+	err = errors.Join(err, berr)
+	if err != nil && ctx.Err() != nil {
+		return voided, err
+	}
 	now := time.Now
 	if j.Now != nil {
 		now = j.Now

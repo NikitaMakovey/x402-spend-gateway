@@ -69,6 +69,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/x402-foundation/x402/go/v2/mechanisms/evm"
 
+	"github.com/NikitaMakovey/x402-spend-gateway/internal/channels"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/finality"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/ledger"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/store"
@@ -162,6 +163,10 @@ type Indexer struct {
 	// RecordDeposits records finalized inbound transfers from non-agent
 	// addresses as ledger deposits.
 	RecordDeposits bool
+	// BatchSettlement also indexes the batch-settlement contract's events of
+	// the agents' channels and books them (channels.ApplyFinalized) in the
+	// range transaction (ADR-0007).
+	BatchSettlement bool
 	// Staging records unfinalized blocks up to StagingDepth above the
 	// finalized head (zero means DefaultStagingDepth).
 	Staging      bool
@@ -342,11 +347,20 @@ func (ix *Indexer) Tick(ctx context.Context) (st Stats, err error) {
 	if err != nil {
 		return st, err
 	}
+	// Read after the head, like the wallets: a channel created later can
+	// have no event at or below it (its first deposit is signed after the
+	// row commits).
+	var channelIDs [][32]byte
+	if ix.BatchSettlement {
+		if channelIDs, err = channels.ChannelIDs(ctx, ix.DB); err != nil {
+			return st, err
+		}
+	}
 	span := ix.maxRange()
 	for ranges := 0; cur.number < headN && ranges < ix.maxRangesPerTick(); {
 		from := cur.number + 1
 		to := cur.number + min(span, headN-cur.number)
-		next, n, d, err := ix.indexRange(ctx, chainID, cur, from, to, head, wallets)
+		next, n, d, err := ix.indexRange(ctx, chainID, cur, from, to, head, wallets, channelIDs)
 		if errors.Is(err, errLogsQuery) && to > from && ctx.Err() == nil {
 			// Providers cap eth_getLogs by block range or by result count.
 			span = (to - from + 1) / 2
@@ -591,7 +605,7 @@ func headerAt(ctx context.Context, src Source, n uint64) (*types.Header, error) 
 // indexRange indexes blocks [from, to] above cursor c and advances the
 // cursor to `to`, in one transaction. It returns the header at `to`.
 func (ix *Indexer) indexRange(ctx context.Context, chainID *big.Int, c cursor, from, to uint64,
-	head *types.Header, wallets map[common.Address]bool,
+	head *types.Header, wallets map[common.Address]bool, channelIDs [][32]byte,
 ) (next *types.Header, events, deposits int, err error) {
 	toHeader := head
 	if to != head.Number.Uint64() {
@@ -610,8 +624,14 @@ func (ix *Indexer) indexRange(ctx context.Context, chainID *big.Int, c cursor, f
 	}
 	// The blocks carrying events, read by number and checked against the
 	// logs' block hashes.
+	clogs, err := ix.fetchChannelLogs(ctx, ethereum.FilterQuery{
+		FromBlock: new(big.Int).SetUint64(from), ToBlock: new(big.Int).SetUint64(to),
+	}, channelIDs)
+	if err != nil {
+		return nil, 0, 0, err
+	}
 	blocks := map[uint64]*types.Header{to: toHeader}
-	for _, l := range logs {
+	for _, l := range slices.Concat(logs, clogs) {
 		h, ok := blocks[l.BlockNumber]
 		if !ok {
 			if h, err = headerAt(ctx, ix.Primary, l.BlockNumber); err != nil {
@@ -643,6 +663,7 @@ func (ix *Indexer) indexRange(ctx context.Context, chainID *big.Int, c cursor, f
 		}
 	}
 	evs := decodeLogs(logs, ix.log())
+	cevs := decodeChannelLogs(chainID, clogs, ix.log())
 
 	err = store.InTx(ctx, ix.DB, func(tx pgx.Tx) error {
 		events, deposits = 0, 0
@@ -670,7 +691,8 @@ func (ix *Indexer) indexRange(ctx context.Context, chainID *big.Int, c cursor, f
 				if err := linkIntent(ctx, tx, ix.Network, e); err != nil {
 					return err
 				}
-			case e.Kind == KindTransfer && ix.RecordDeposits && wallets[e.To] && !wallets[e.From] && e.Value.Sign() > 0:
+			case e.Kind == KindTransfer && ix.RecordDeposits && wallets[e.To] && !wallets[e.From] && !fromContract(e.From) &&
+				e.Value.Sign() > 0:
 				ok, err := recordDeposit(ctx, tx, chainID, ix.Network, e)
 				if err != nil {
 					return err
@@ -678,6 +700,17 @@ func (ix *Indexer) indexRange(ctx context.Context, chainID *big.Int, c cursor, f
 				if ok {
 					deposits++
 				}
+			}
+		}
+		// After the token events: a deposit is matched with the
+		// AuthorizationUsed of its transaction.
+		for _, e := range cevs {
+			inserted, err := storeChannelEvent(ctx, tx, e)
+			if err != nil {
+				return err
+			}
+			if inserted {
+				events++
 			}
 		}
 		tag, err := tx.Exec(ctx, `

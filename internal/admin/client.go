@@ -84,6 +84,13 @@ func (c *Client) Budget(ctx context.Context, agentID uuid.UUID, day time.Time) (
 	return out, err
 }
 
+// Channels lists the agent's batch-settlement channels.
+func (c *Client) Channels(ctx context.Context, agentID uuid.UUID) (ChannelList, error) {
+	var out ChannelList
+	err := c.do(ctx, http.MethodGet, "/admin/v1/agents/"+agentID.String()+"/channels", nil, &out)
+	return out, err
+}
+
 // Mandates lists mandates ("" status or uuid.Nil agent: all).
 func (c *Client) Mandates(ctx context.Context, status string, agentID uuid.UUID) ([]MandateView, error) {
 	q := url.Values{}

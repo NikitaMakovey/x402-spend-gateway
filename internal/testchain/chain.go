@@ -29,6 +29,7 @@ import (
 
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/config"
 	"github.com/NikitaMakovey/x402-spend-gateway/internal/testchain/mockusdc"
+	bsartifacts "github.com/NikitaMakovey/x402-spend-gateway/test/contracts/batch-settlement"
 )
 
 // Multicall3 runtime bytecode, fetched once with eth_getCode from Polygon Amoy.
@@ -117,6 +118,8 @@ func New(tb testing.TB, opts ...Option) *Chain {
 	eth := new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil) // 100 ETH
 	alloc := types.GenesisAlloc{
 		common.HexToAddress(evm.MULTICALL3Address): {Code: common.FromHex(strings.TrimSpace(multicall3Hex))},
+		// The deterministic CREATE2 deployer, for DeployBatchSettlement.
+		bsartifacts.Deployer: {Code: bsartifacts.DeployerRuntime()},
 	}
 	for _, a := range []Account{c.Deployer, c.Agent, c.Seller, c.Facilitator} {
 		alloc[a.Address] = types.Account{Balance: eth}

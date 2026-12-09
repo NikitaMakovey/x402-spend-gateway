@@ -1,0 +1,117 @@
+# Cross-repo batch-settlement e2e (R2): anvil with the official contracts at
+# the canonical addresses + MockUSDC3009, Postgres (databases `spendgate` and
+# `hub`), and the Rust hub (seller + facilitator) built from the
+# x402-batch-settlement-rs checkout in HUB_REPO_DIR. The gateway runs in the
+# Go test process (test/e2ebatch). `make e2e-batch` drives the whole thing.
+#
+#   HUB_REPO_DIR=../x402-batch-settlement-rs make e2e-batch
+#
+# FOUNDRY_IMAGE defaults to the digest pin. An image loaded with `docker load`
+# (no repo digest) can override it: FOUNDRY_IMAGE=ghcr.io/foundry-rs/foundry:v1.10.1.
+#
+# Observed on foundry v1.10.1 with --slots-in-an-epoch 1: the `finalized` tag
+# reports latest - 2. The test advances finality with anvil_mine, never by
+# sleeping.
+#
+# Host ports (loopback only): anvil 8545, hub 8402 (seller/facilitator) and
+# 8403 (admin), Postgres E2E_BATCH_PG_PORT (default 55432).
+name: x402-e2e-batch
+
+x-foundry-image: &foundry-image ${FOUNDRY_IMAGE:-ghcr.io/foundry-rs/foundry:v1.10.1@sha256:477ed6a2574fcec250633915433201994a92dc7476697cda02adf684d9b42092}
+
+services:
+  anvil:
+    image: *foundry-image
+    entrypoint: ["anvil"]
+    command: ["--host", "0.0.0.0", "--port", "8545", "--chain-id", "31337", "--slots-in-an-epoch", "1"]
+    ports:
+      - "127.0.0.1:${E2E_BATCH_ANVIL_PORT:-8545}:8545"
+    healthcheck:
+      test: ["CMD", "cast", "block-number", "--rpc-url", "http://127.0.0.1:8545"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  # One-shot: MockUSDC3009 (account #0's first CREATE), then the CREATE2
+  # deployments of x402BatchSettlement and ERC3009DepositCollector. Idempotent.
+  deployer:
+    image: *foundry-image
+    entrypoint: ["/bin/sh", "/deploy/deploy.sh"]
+    environment:
+      RPC_URL: http://anvil:8545
+      ARTIFACTS_DIR: /artifacts
+      TOKEN_BIN: /token/MockUSDC3009.bin
+      OUT_DIR: /tmp/out # the foundry image runs as a non-root user; addresses.json is also printed
+    volumes:
+      - ./deploy.sh:/deploy/deploy.sh:ro
+      - ../../test/contracts/batch-settlement:/artifacts:ro
+      - ../../test/contracts/MockUSDC3009.bin:/token/MockUSDC3009.bin:ro
+    depends_on:
+      anvil:
+        condition: service_healthy
+    restart: "no"
+
+  postgres:
+    image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    command: ["postgres", "-c", "max_connections=200"]
+    environment:
+      POSTGRES_USER: spendgate
+      POSTGRES_PASSWORD: spendgate
+      POSTGRES_DB: spendgate
+    volumes:
+      - ./initdb.sql:/docker-entrypoint-initdb.d/00-hub.sql:ro
+    ports:
+      - "127.0.0.1:${E2E_BATCH_PG_PORT:-55432}:5432"
+    healthcheck:
+      # Over TCP: the image's init server listens on the unix socket only, so
+      # a TCP answer means initdb.sql (database `hub`) has run.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "spendgate", "-d", "hub"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  # Healthy once GET /readyz answers 200 (`x402-hub healthcheck`: DB
+  # reachable, contract code check passed); `up --wait` waits for it, and
+  # the test polls /readyz again after restarting the hub.
+  hub:
+    image: x402-hub:dev
+    build:
+      context: ${HUB_REPO_DIR:-../../../x402-batch-settlement-rs}
+      dockerfile: crates/x402-batch-settlement-hub/Dockerfile
+    environment:
+      HUB_DATABASE_URL: postgres://spendgate:spendgate@postgres:5432/hub
+      HUB_RPC_URL: http://anvil:8545
+      HUB_CHAIN_ID: "31337"
+      HUB_TOKEN_ADDRESS: "0x5FbDB2315678afecb367f032d93F642f64180aa3"
+      HUB_TOKEN_NAME: USDC
+      HUB_TOKEN_VERSION: "2"
+      HUB_RECEIVER_ADDRESS: "0x90F79bf6EB2c4f870365E785982E1f101E93b906" # anvil #3
+      # anvil #2 (receiverAuthorizer) / #1 (tx sender): public development keys.
+      HUB_RECEIVER_AUTHORIZER_KEY: "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a"
+      HUB_TX_SENDER_KEY: "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+      HUB_ADMIN_TOKEN: ${E2E_BATCH_HUB_ADMIN_TOKEN:-e2e-admin-token}
+      # /verify and /settle are served only with a token (TestHubAsFacilitatorForGoServer).
+      HUB_FACILITATOR_TOKEN: ${E2E_BATCH_HUB_FACILITATOR_TOKEN:-e2e-facilitator-token}
+      HUB_PUBLIC_URL: http://127.0.0.1:8402
+      HUB_PRICE: "10000"
+      HUB_WITHDRAW_DELAY: "900"
+      HUB_MAX_TIMEOUT_SECONDS: "300"
+      # DoD: one explicit claim through the admin API, nothing automatic.
+      HUB_CLAIM_INTERVAL_SECS: "0"
+      HUB_CLAIM_THRESHOLD: "0"
+      RUST_LOG: ${HUB_RUST_LOG:-info}
+    ports:
+      - "127.0.0.1:8402:8402"
+      - "127.0.0.1:8403:8403"
+    healthcheck:
+      test: ["CMD", "x402-hub", "healthcheck"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+    # Postgres or anvil not answering yet at boot: the hub exits, compose restarts it.
+    restart: on-failure
+    depends_on:
+      postgres:
+        condition: service_healthy
+      deployer:
+        condition: service_completed_successfully

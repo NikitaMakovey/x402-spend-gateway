@@ -143,6 +143,9 @@ type Rules struct {
 	// the gateway allowlists (which already pins the EIP-712 domains).
 	AllowedAssets []AssetRef   `json:"allowed_assets,omitempty"`
 	Origins       []OriginRule `json:"origins"`
+	// BatchSettlement allows paying `batch-settlement` requirements through
+	// payment channels (ADR-0007). Absent: denied (batch_settlement_disabled).
+	BatchSettlement *BatchSettlementRules `json:"batch_settlement,omitempty"`
 }
 
 // Parse decodes and validates rules. Unknown fields are an error (a typo such
@@ -257,6 +260,11 @@ func (r *Rules) normalize() error {
 			if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, "?#;\\%") || hasDotSegment(p) {
 				return fmt.Errorf("policy: origins[%d].url_prefixes[%d] %q must be a decoded path starting with / (no query, fragment, ';', '\\', '%%' or dot segments)", i, j, p)
 			}
+		}
+	}
+	if b := r.BatchSettlement; b != nil {
+		if err := b.normalize(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -389,6 +397,13 @@ const (
 	// ReasonBackstop is decided by the database (payments.Reserve): the hold
 	// broke the active policy although the evaluation allowed it.
 	ReasonBackstop Reason = "policy_backstop"
+	// Batch-settlement reasons (BatchSettlementRules), decided by
+	// payments.Reserve and the channel reservations.
+	ReasonBatchDisabled      Reason = "batch_settlement_disabled"
+	ReasonWithdrawDelay      Reason = "withdraw_delay_too_long"
+	ReasonEscrowLimit        Reason = "escrow_limit"
+	ReasonChannelLimit       Reason = "channel_limit"
+	ReasonChannelUnderfunded Reason = "channel_underfunded"
 )
 
 // Payment is what the gateway is about to pay.

@@ -22,7 +22,8 @@ The x402 SDK caps a single payment (`SpendControls`). Agents also need daily and
 | I5 | Thin MCP server (`pay`, `get_budget`, `request_mandate`) for Claude Code and other agents | done · [v0.0.5](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.5) |
 | I4 | Indexer (finalized-only, reorg staging, stall alert, RPC quorum) + ledger↔chain reconciliation ([ADR-0006](docs/adr/0006-finality-via-finalized-tag.md)) | done · [v0.0.6](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.6) |
 | R1 | Rust `batch-settlement` voucher verifier ([x402-batch-settlement-rs](https://github.com/NikitaMakovey/x402-batch-settlement-rs)) | [v0.0.1](https://github.com/NikitaMakovey/x402-batch-settlement-rs/releases/tag/v0.0.1) (separate repo) |
-| R2 | Rust batch-settlement hub + gateway channel accounting | next |
+| R2 | Gateway side of `batch-settlement`: channels, escrow accounting, contract indexing, `channel_overclaim` recon ([ADR-0007](docs/adr/0007-batch-settlement-channel-accounting.md)); Rust hub ([x402-batch-settlement-rs](https://github.com/NikitaMakovey/x402-batch-settlement-rs) `x402-batch-settlement-hub`) and the cross-repo e2e (`make e2e-batch`: 1000 vouchers → 1 claim) | [v0.0.7](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.7) + hub [v0.0.2](https://github.com/NikitaMakovey/x402-batch-settlement-rs/releases/tag/v0.0.2) |
+| I7 | Observability, load tests, final threat model | next |
 
 Changelog: [CHANGELOG.md](CHANGELOG.md) · Full plan: [docs/iterations.md](docs/iterations.md) · Threat model: [docs/threat-model.md](docs/threat-model.md) · ADRs: [docs/adr](docs/adr)
 
@@ -221,6 +222,57 @@ The ledger is checked against the chain by an indexer and a reconciler that foll
 bin/spendgate indexer run -once
 bin/spendgate recon run -from 2026-12-08T00:00:00Z -to 2026-12-09T00:00:00Z > recon.json || echo "discrepancies, see recon.json"
 ```
+
+### Batch-settlement channels (R2)
+
+The gateway can pay a seller that offers `batch-settlement` in `accepts[]` through the official SDK client and the canonical `x402BatchSettlement` contract (`0x4020074e9dF2ce1deE5A9C1b5c3f541D02a10003`). Accounting follows [ADR-0007](docs/adr/0007-batch-settlement-channel-accounting.md): a deposit moves money from the wallet to `escrow:{channel}`; each voucher holds only its **ceiling increment** (`escrow_held:{channel}`, never the seller's reported charge); a finalized `Claimed` posts `escrow → expense` (capped at the highest ceiling the gateway signed); refunds and withdrawals return escrow to the wallet.
+
+- Off by default: `BATCH_SETTLEMENT_ENABLED=true` (needs `INDEXER_ENABLED`), and each agent's policy needs a `batch_settlement` block:
+
+```json
+"batch_settlement": {"enabled": true, "escrow_max": "5000000", "deposit_amount": "1000000",
+                     "max_withdraw_delay_s": 900, "max_channels_per_origin": 2, "prefer": true}
+```
+
+- `escrow_max` caps what the agent has in channels per asset, separately from `daily_max`; daily limits count exposure increments. `max_withdraw_delay_s` caps how long escrow can stay locked if the seller stops cooperating.
+- At startup the runtime code at the contract and collector addresses is compared byte for byte with the pinned build, its immutables filled with the values expected on the configured network (EIP-712 domain, the collector's settlement address) (`BATCH_SETTLEMENT_VERIFY_CODE`, default true); a mismatch or an unreadable code logs `ALERT` and disables channel payments.
+- Deposit size: the policy's `deposit_amount`, otherwise `max(minimum, 5 × amount)`; the seller's `extra.minDeposit` is only a minimum and never raises the deposit beyond it. `escrow_max` trims it.
+- One intent pays at most its amount: a corrective 402 that would make the intent's vouchers exceed it is refused (`502 intent_resolved`, final for the idempotency key), and the database re-checks it per intent.
+- One payment per channel at a time (`CHANNEL_LEASE_TIMEOUT`, `CHANNEL_LEASE_WAIT`); a busy channel answers `409 channel_busy`.
+- `spendctl channels -agent AGENT` (or `GET /admin/v1/agents/{id}/channels`) shows deposits, ceiling, claimed, held, escrow and the indexed contract state.
+- Recon adds `channel_overclaim` (the contract's `totalClaimed` above the highest ceiling the gateway signed: the agent key signed a voucher elsewhere), `channel_balance_drift` and `channel_unknown_deposit`.
+
+#### Cross-repo e2e with the Rust hub (`make e2e-batch`)
+
+`make e2e-batch` runs the gateway against the Rust hub ([x402-batch-settlement-rs](https://github.com/NikitaMakovey/x402-batch-settlement-rs), crate `x402-batch-settlement-hub`: seller and facilitator) on a real chain. It needs docker and a checkout of the Rust repo:
+
+```sh
+HUB_REPO_DIR=../x402-batch-settlement-rs make e2e-batch   # the default is the sibling directory
+```
+
+`deploy/e2e-batch/compose.yaml` starts anvil (foundry, pinned by digest), deploys `MockUSDC3009` and the official `x402BatchSettlement` and `ERC3009DepositCollector` at their canonical CREATE2 addresses (`deploy.sh`, the same script as the Rust repo's), starts Postgres (databases `spendgate` and `hub`), and builds and starts the hub. The gateway runs inside the test (`test/e2ebatch`, build tag `e2ebatch`) and is wired like `spendgate serve`: agent API, indexer, finality poller and recovery job, on a fresh database for each run. The agent calls `POST /v1/fetch` over HTTP. The tests:
+
+- `TestBatch1000VouchersOneClaim` (the R2 definition of done): an agent with 100 USDC makes 1000 paid requests to the hub at 0.01 USDC each. That is one deposit of 20 USDC and then vouchers. The hub is restarted after request 500. The test then claims once through the hub's admin API and checks:
+  - exactly one claim transaction and one `Claimed` log for the channel (10 USDC);
+  - gateway expense == hub claimed == onchain `totalClaimed` delta;
+  - `claimed ≤ signed_ceiling`;
+  - wallet, ledger and chain agree, and the trial balance is 0;
+  - budgets: spent 10 USDC, nothing held;
+  - all 1000 intents are settled, recon is clean, and the budgets have no drift.
+- `TestBatchCorrective402`: the gateway loses the SDK client's channel cache, so it signs a voucher that is too low. The hub answers with a corrective 402, and the gateway re-signs once in the same request without raising exposure.
+- `TestHubAsFacilitatorForGoServer`: a Go SDK resource server uses the hub as its facilitator, is paid through the gateway, and claims and sweeps through the hub's `/settle`.
+
+Variables:
+
+| Variable | Effect |
+|---|---|
+| `E2E_BATCH_KEEP=1` | Leaves the stack running after the tests. |
+| `E2E_BATCH_PG_PORT` | Host port for Postgres. Default 55432. The hub uses 8402/8403. |
+| `E2E_BATCH_ANVIL_PORT` | Host port for anvil. Default 8545. |
+| `E2E_BATCH_HUB_FACILITATOR_TOKEN` | The hub's `HUB_FACILITATOR_TOKEN` (its `/verify` and `/settle` are off without one) and the token `TestHubAsFacilitatorForGoServer` sends. Default `e2e-facilitator-token`. |
+| `FOUNDRY_IMAGE` | Replaces the digest-pinned foundry image, for example with a locally loaded `ghcr.io/foundry-rs/foundry:v1.10.1`. |
+
+`make e2e-batch-up` and `make e2e-batch-down` only start and stop the stack. On one laptop the 1000 requests take about 30–35 s, and the whole target about 50 s once the hub image is cached.
 
 ### Use with Claude Code
 

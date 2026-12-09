@@ -67,11 +67,14 @@ func newIndexer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, eth 
 		StartBlock:     cfg.Indexer.StartBlock,
 		MaxRange:       cfg.Indexer.MaxRange,
 		RecordDeposits: cfg.Indexer.RecordDeposits,
-		Staging:        cfg.Indexer.Staging,
-		StagingDepth:   cfg.Indexer.StagingDepth,
-		StallAfter:     cfg.Indexer.StallAfter,
-		Interval:       cfg.Indexer.Interval,
-		Log:            log,
+		// Also for `indexer run` with batch settlement off: channels opened
+		// before keep being booked.
+		BatchSettlement: true,
+		Staging:         cfg.Indexer.Staging,
+		StagingDepth:    cfg.Indexer.StagingDepth,
+		StallAfter:      cfg.Indexer.StallAfter,
+		Interval:        cfg.Indexer.Interval,
+		Log:             log,
 	}
 	closeFn := func() {}
 	if cfg.QuorumRPCURL != "" {

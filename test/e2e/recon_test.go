@@ -44,7 +44,7 @@ func newReconEnv(t *testing.T, o gwOptions) *reconEnv {
 		ix: &indexer.Indexer{
 			DB: e.pool, Primary: indexer.Source{Head: finality.FinalizedTag{Client: e.chain.Client}, Chain: e.chain.Client},
 			Network: string(e.chain.Network), Tokens: []common.Address{e.chain.Token}, StartBlock: &start,
-			RecordDeposits: true, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			RecordDeposits: true, BatchSettlement: o.batch != nil, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
 		rc: &recon.Reconciler{
 			DB: e.pool, Network: string(e.chain.Network), Tokens: []common.Address{e.chain.Token}, Chain: e.chain,

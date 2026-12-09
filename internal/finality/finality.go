@@ -143,7 +143,10 @@ type Poller struct {
 	// indexer found that the node's finalized chain differs from the stored
 	// one, I8) pauses settling and voiding, which would read the same node.
 	Halted func() error
-	Log    *slog.Logger
+	// Deposits also voids signed batch-settlement deposit authorizations
+	// that were not used by a finalized block past validBefore (ADR-0007).
+	Deposits bool
+	Log      *slog.Logger
 
 	mu            sync.Mutex
 	lastFinalized *big.Int
@@ -243,6 +246,11 @@ func (p *Poller) Tick(ctx context.Context) (Stats, error) {
 			}
 		}
 	}
+	if p.Deposits {
+		n, err := p.voidDeposits(ctx, head)
+		st.Voided += n
+		errs = append(errs, err)
+	}
 	return st, errors.Join(errs...)
 }
 
@@ -278,7 +286,7 @@ func listOpen(ctx context.Context, q store.DBTX, network string, after *listCurs
 		SELECT i.id, i.created_at, i.asset, a.from_addr, a.nonce, a.valid_before
 		FROM payment_intents i
 		JOIN authorizations a ON a.intent_id = i.id
-		WHERE i.network = $1
+		WHERE i.network = $1 AND i.scheme = 'exact'
 		  AND (i.state = 'submitted' OR (i.state = 'authorized' AND a.signature IS NOT NULL))
 		  AND ($3::timestamptz IS NULL OR (i.created_at, i.id) > ($3::timestamptz, $4::uuid))
 		ORDER BY i.created_at, i.id

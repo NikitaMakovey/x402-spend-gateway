@@ -133,3 +133,26 @@ func TestNewValidates(t *testing.T) {
 		t.Fatal("empty config accepted")
 	}
 }
+
+func TestDepositSize(t *testing.T) {
+	n := func(v int64) *big.Int { return big.NewInt(v) }
+	for _, c := range []struct {
+		name                         string
+		minimum, request, want, room *big.Int
+		out                          int64
+	}{
+		// The seller's extra.minDeposit is not an input: a seller asking for a
+		// huge minDeposit gets 5 × amount (or the policy's deposit_amount).
+		{"default 5x amount", n(10_000), n(10_000), nil, nil, 50_000},
+		{"minimum above 5x", n(80_000), n(10_000), nil, nil, 80_000},
+		{"policy deposit_amount", n(10_000), n(10_000), n(1_000_000), nil, 1_000_000},
+		{"policy below minimum", n(30_000), n(10_000), n(20_000), nil, 30_000},
+		{"trimmed to escrow room", n(10_000), n(10_000), n(1_000_000), n(400_000), 400_000},
+		{"room below minimum: untouched, the reservation refuses", n(10_000), n(10_000), nil, n(5_000), 50_000},
+		{"unparsable request amount", n(10_000), nil, nil, nil, 10_000},
+	} {
+		if got := depositSize(c.minimum, c.request, c.want, c.room); got.Cmp(n(c.out)) != 0 {
+			t.Errorf("%s: %s, want %d", c.name, got, c.out)
+		}
+	}
+}

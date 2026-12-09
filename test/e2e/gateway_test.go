@@ -75,6 +75,10 @@ type gwOptions struct {
 	altPrice int64
 	// altPayTo is the alternate seller's payTo; zero means chain.Seller.
 	altPayTo common.Address
+	// batch, if set, deploys the batch-settlement contract and puts a
+	// batch-settlement seller (testchain.StartBatchSeller) in front instead
+	// of the demo seller; the gateway accepts batch-settlement.
+	batch *testchain.BatchSellerOptions
 }
 
 // gwEnv is a running gateway in front of the demo seller, on a simulated
@@ -96,6 +100,8 @@ type gwEnv struct {
 	useAlt     atomic.Bool   // serve gwOptions.altPrice
 	admin      *admin.Client // the admin listener, with an admin key
 	adminURL   string
+	// batchSeller is the batch-settlement seller (gwOptions.batch).
+	batchSeller *testchain.BatchSeller
 }
 
 func newGateway(t *testing.T, o gwOptions) *gwEnv {
@@ -147,6 +153,13 @@ func newGateway(t *testing.T, o gwOptions) *gwEnv {
 	t.Cleanup(sellerSrv.Close)
 	e.sellerURL = sellerSrv.URL + seller.PaidPath
 	e.origin = strings.TrimSuffix(sellerSrv.URL, "/")
+	if o.batch != nil {
+		chain.DeployBatchSettlement(t)
+		chain.Finalize(t)
+		e.batchSeller = chain.StartBatchSeller(t, *o.batch)
+		e.sellerURL = e.batchSeller.URL + "/paid/x"
+		e.origin = strings.TrimSuffix(e.batchSeller.URL, "/")
+	}
 
 	key, hash, err := agents.NewAPIKey()
 	if err != nil {
@@ -180,12 +193,13 @@ func newGateway(t *testing.T, o gwOptions) *gwEnv {
 	gw, err := gateway.New(gateway.Config{
 		DB:          pool,
 		Egress:      egress.New(egressOpts),
-		Policy:      requirements.Policy{Allowlist: allow, MaxTimeout: o.maxTimeout},
+		Policy:      requirements.Policy{Allowlist: allow, MaxTimeout: o.maxTimeout, BatchSettlement: o.batch != nil},
 		Signer:      &signer.Service{DB: pool, Keys: signer.NewKeyring(key2), Allowlist: allow, MaxWindow: o.maxTimeout, Now: e.gwClock.Now},
 		Idempotency: &idempotency.Store{DB: pool, Now: e.idemClock.Now},
 		Now:         e.gwClock.Now,
 		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		TestHooks:   o.hooks,
+		Batch:       gateway.BatchConfig{Reader: chain.Client},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -196,7 +210,7 @@ func newGateway(t *testing.T, o gwOptions) *gwEnv {
 
 	e.poller = &finality.Poller{
 		DB: pool, Head: finality.FinalizedTag{Client: chain.Client}, Chain: chain, Network: string(chain.Network),
-		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Deposits: o.batch != nil,
 	}
 	e.recovery = &recovery.Job{DB: pool, After: time.Millisecond, Now: e.gwClock.Now}
 

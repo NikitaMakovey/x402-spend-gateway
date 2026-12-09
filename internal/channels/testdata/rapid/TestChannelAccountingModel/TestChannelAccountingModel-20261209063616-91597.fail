@@ -1,0 +1,36 @@
+# 2026/12/09 06:36:16.294619 [TestChannelAccountingModel] [rapid] draw steps: 3
+# 2026/12/09 06:36:16.294625 [TestChannelAccountingModel] [rapid] draw op0: "pay"
+# 2026/12/09 06:36:16.294627 [TestChannelAccountingModel] [rapid] draw inc: 1
+# 2026/12/09 06:36:16.300634 [TestChannelAccountingModel] [rapid] draw deposit: 1
+# 2026/12/09 06:36:16.321468 [TestChannelAccountingModel] [rapid] draw op1: "refund"
+# 2026/12/09 06:36:16.321473 [TestChannelAccountingModel] [rapid] draw refund: 1
+# 2026/12/09 06:36:16.328148 [TestChannelAccountingModel] [rapid] draw op2: "pay"
+# 2026/12/09 06:36:16.328150 [TestChannelAccountingModel] [rapid] draw inc: 1
+# 2026/12/09 06:36:16.334374 [TestChannelAccountingModel] [rapid] draw deposit: 1
+# 2026/12/09 06:36:16.342837 [TestChannelAccountingModel] voucher: channels: policy denied (channel_underfunded): voucher ceiling 2 is above the channel's committed escrow 1
+# 
+v0.4.8#15092163619444223005
+0x0
+0x38e38e38e38e4
+0x2
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1f2b5a0e61c3a6
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
