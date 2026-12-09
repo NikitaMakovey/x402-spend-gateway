@@ -20,7 +20,8 @@ import (
 //   - available = funded - open holds - posted - never negative;
 //   - held = sum of open holds; expense = sum of posted holds;
 //   - a hold above the available balance is refused;
-//   - a resolved hold can be neither posted nor voided again (I12).
+//   - a resolved hold can be neither posted nor voided again (I12);
+//   - the balance projection equals the entries (CheckProjection).
 func TestLedgerProperties(t *testing.T) {
 	base := newFixture(t)
 	rapid.Check(t, func(rt *rapid.T) {
@@ -109,6 +110,7 @@ func TestLedgerProperties(t *testing.T) {
 					held += v
 				}
 				f.expect(available(), held, posted)
+				f.expectProjection()
 			},
 		})
 	})

@@ -32,6 +32,7 @@ import (
 	"math/big"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -252,4 +253,63 @@ func startContainer(ctx context.Context) (dsn string, teardown func(), err error
 		return "", nil, err
 	}
 	return dsn, teardown, nil
+}
+
+// ServingRoleGrants are the grants of ADR-0004's serving role that the
+// role tests need: it owns nothing, reads everything, appends to the ledger
+// and the intent tables, and may update only the columns the application
+// writes. {role} is replaced by the role name.
+var ServingRoleGrants = []string{
+	`GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role}`,
+	`GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {role}`,
+	`GRANT INSERT ON ledger_accounts, ledger_transactions, ledger_entries, payment_intents, intent_requirements,
+	 authorizations, budgets, counterparty_usage TO {role}`,
+	`GRANT UPDATE ON payment_intents, authorizations TO {role}`,
+	`GRANT UPDATE (limit_amount, updated_at) ON budgets, counterparty_usage TO {role}`,
+}
+
+// RoleConn returns a connection that runs as a new role that owns nothing
+// (SET ROLE), with the given grants ({role} is replaced by its name). The
+// connection and the role are dropped when the test ends, with whatever the
+// role created (temporary tables, functions). The test is skipped when the
+// test database user cannot create roles.
+func RoleConn(tb testing.TB, grants ...string) *pgx.Conn {
+	tb.Helper()
+	p := Pool(tb)
+	ctx := context.Background()
+	var suffix [6]byte
+	_, _ = rand.Read(suffix[:])
+	role := "sg_test_" + hex.EncodeToString(suffix[:])
+	if _, err := p.Exec(ctx, "CREATE ROLE "+role+" NOLOGIN"); err != nil {
+		if pgErr, ok := store.PgError(err); ok && pgErr.Code == store.CodeInsufficientPrivilege {
+			tb.Skipf("pgtest: cannot create a role: %v", err)
+		}
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() {
+		ctx := context.Background()
+		if _, err := p.Exec(ctx, "DROP OWNED BY "+role); err != nil {
+			tb.Errorf("pgtest: drop owned by %s: %v", role, err)
+		}
+		if _, err := p.Exec(ctx, "DROP ROLE "+role); err != nil {
+			tb.Errorf("pgtest: drop role %s: %v", role, err)
+		}
+	})
+	for _, g := range grants {
+		if _, err := p.Exec(ctx, strings.ReplaceAll(g, "{role}", role)); err != nil {
+			tb.Fatalf("pgtest: %s: %v", g, err)
+		}
+	}
+	c, err := p.Acquire(ctx)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	// Hijacked: closed at the end instead of returned to the pool, so the
+	// role's session state (temporary objects, SET ROLE) dies with it.
+	conn := c.Hijack()
+	tb.Cleanup(func() { _ = conn.Close(context.Background()) })
+	if _, err := conn.Exec(ctx, "SET ROLE "+role); err != nil {
+		tb.Fatal(err)
+	}
+	return conn
 }

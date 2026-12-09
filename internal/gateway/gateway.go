@@ -487,7 +487,12 @@ func (x *exchange) payFor(out *egress.Response, resume uuid.UUID) idempotency.Re
 	u, _ := x.s.cfg.Egress.CheckURL(x.req.URL) // validated before
 	var res payments.Reservation
 	ctx, span := telemetry.Start(x.ctx, "gateway.reserve", attribute.Bool("spendgate.resume", resume != uuid.Nil))
-	err = store.InTx(ctx, x.s.cfg.DB, func(tx pgx.Tx) error {
+	// A deadlock victim is run again (store.InTxRetry); SetIntent records
+	// the intent on the lock in memory, so each attempt starts from the
+	// lock as it was.
+	lockIntent := x.lock.IntentID
+	err = store.InTxRetry(ctx, x.s.cfg.DB, func(tx pgx.Tx) error {
+		x.lock.IntentID = lockIntent
 		var err error
 		res, err = payments.Reserve(ctx, tx, payments.ReserveRequest{
 			AgentID:     x.agent.ID,

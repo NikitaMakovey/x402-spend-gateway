@@ -5,6 +5,43 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+## [v0.1.0] - 2026-12-09 — I8: Publication
+
+I8: publication. First minor release: all planned iterations (I0–I8, R1, R2) are done.
+
+### Added
+- `make demo` (`scripts/demo.sh`, `demo/`): the narrated money-invariants demo, offline on a local stack. 13 PASS lines, each verified against Postgres and the chain:
+  1. 100 concurrent paid requests against a budget for 5: exactly 5 paid, 95 `policy_denied`; `spent` = the limit; the seller's onchain delta = `expense:{origin}`.
+  2. `kill -9` of the gateway with 20 payments in flight (killed once at least 8 are signed), restart, retries with the same `Idempotency-Key`s until every key has a final answer (failing otherwise): each answer matches its intent (200: settled; 402, or 409 `intent_resolved` for a late retry: signed and voided after `validBefore`; 409 `intent_resolved`: unsigned and voided by recovery); exactly one intent, hold and nonce per key and one post or void per intent; every signed void happened when the chain's clock was past `validBefore` (a watcher reads the chain when a void appears); a "late seller" replays every stored signature with `transferWithAuthorization` and each must revert; onchain transfers = settled intents.
+  3. 1000 paid requests → 1000 vouchers → 1 claim transaction by the Rust hub; expense = onchain `totalClaimed` delta; claimed ≤ signed ceiling.
+  4. Recon clean; then a transfer with the agent key outside the gateway (`onchain_no_intent`, `wallet_balance_drift`) and a tampered balance projection (`ledger_projection_drift`).
+  - Stack: `deploy/e2e-batch/compose.yaml` as compose project `x402-demo` on its own ports: anvil with MockUSDC (EIP-3009) and the official batch-settlement contracts, Postgres, the Rust hub (`x402-batch-settlement-rs` v0.0.2, built once from `HUB_REPO_DIR` or a clone of the tag). The x402 SDK exact facilitator with a local signer and SDK-middleware sellers run in the demo process; the gateway runs as a child process (indexer, finality poller, recovery job) so it can be killed.
+  - `make demo-down`, `DEMO_OFFLINE=1` (no downloads: `GOPROXY=off`, `--pull never`, no hub clone or build), `DEMO_PROJECT` (compose project; default `x402-demo`), `DEMO_*_PORT`, `DEMO_KEEP`, `DEMO_PACE` (pauses for recording), `DEMO_VOUCHERS`; `docs/demo.tape` for vhs. The demo program is built before the stack starts, and the stack is removed on any failure or Ctrl-C (unless `DEMO_KEEP`). The hub image is tagged with `git describe --tags --always --dirty` of its source. The gateway child answers with its pid, so a stale process on the gateway port is detected at start.
+  - Measured from a fresh clone on an M1 Pro laptop: 83 s with warm docker images and Go caches (also after the review changes, 13 checks), 113 s with an empty Go build cache (README). A fully cold machine also downloads about 1 GB of Go modules and 2.5 GB of images and builds the hub image once (about 3 min).
+- Account balance projection (migration `00008_ledger_balances`):
+  - `ledger_account_balances`: one row per wallet, held, escrow and escrow_held account (balance and entry count), backfilled by the migration and maintained by a statement-level `AFTER INSERT` trigger on `ledger_entries` in the same transaction (rows locked in `account_id` order). Sink accounts (`expense:*`, `equity:*`) are not projected.
+  - Guarded: the application cannot insert, update, delete or truncate it. The trigger functions are `SECURITY DEFINER` with `EXECUTE` revoked from `PUBLIC` and check the table they fire on; the guard trigger accepts only writes from a trigger running as the owner. A deferred constraint trigger `ledger_no_overdraft` refuses a negative balance at COMMIT (database backstop of the hold's check, `ledger.IsOverdraft`). The backfill refuses a ledger that already has a negative projected account, and waits at most 5 s (`lock_timeout`) for the ledger table locks.
+  - `ledger.Hold` (and the channel deposit hold) read the wallet's balance from the projection under the same wallet lock. `channels_assert_consistent` reads it too, and so does the channel `rebalance` (new `ledger.ProjectedBalance`) on every voucher, deposit, claim and refund.
+  - `ledger.CheckProjection` compares each projected row with `SUM(entries)` and the entry count; `spendgate budgets-reconcile` runs it; recon reports `ledger_projection_drift`.
+  - Tests: `TestProjectionFollowsLedger`, `TestProjectionGuarded`, `TestProjectionGuardedAgainstServingRole` (as a role with the serving grants: attaching the projection functions to a temporary table, shadowing the projection with a temporary table inside the overdraft check), `TestProjectedBalance`, `TestNoOverdraftBackstop`, `TestCheckProjectionDetectsDrift`, `TestProjectionUnderConcurrency` (16 workers), the projection invariant in `TestLedgerProperties` (rapid), `internal/store` `TestBalanceProjectionBackfill` (migrate down to 7, write, refuse a negative legacy account, up to 8, check), `TestTriggerFunctionsPinSearchPath`, `test/e2e` `TestReconcileLedgerProjectionDrift`.
+- `docs/upstream.md`: the prepared upstream contribution (an onchain check of the SDK's default asset EIP-712 domains) and the planned x402-rs issue. Neither has been opened.
+- `docs/blog/finality-draft.md`: first `cmd/finality-probe` data, 10 minutes per network on 2026-12-09 (120 samples each, 5 s interval, publicnode RPCs): `finalized` trailed `latest` by a median of 2 blocks on both networks (3 s on mainnet, 2 s on Amoy), max 3 blocks / 5 s and 4 blocks / 4 s, no stall, no negative lag.
+
+### Security
+- Trigger functions run with `search_path` pinned to their schema, then `pg_temp` (migration `00008`). Before, a role that does not own the schema could create a temporary table named like a ledger or budget table and have it shadow the real one inside the triggers of its own session (for example the overdraft check).
+- Budgets (pre-existing since v0.0.4, I3): `budgets_guard` accepted a change of `spent`/`held` from any trigger (depth ≥ 2), so a role with `UPDATE` on `budgets` (the serving role needs it for `limit_amount`) could reset them from a trigger on a temporary table. The budget projection functions now run as the owner (`SECURITY DEFINER`, `EXECUTE` revoked from `PUBLIC`) and the guard also requires the owner; ADR-0004 grants the serving role only `UPDATE (limit_amount, updated_at)` on `budgets` and `counterparty_usage`. Test: `internal/budgets` `TestProjectionGuardedAgainstServingRole`.
+- Deployments where the gateway connects as the table owner were not exposed to either (the owner can disable triggers anyway); ADR-0004 recommends a separate serving role.
+
+### Fixed
+- Lock order with the balance projection: the indexer records wallet funding after the channel events of a range, and the request path's reservations (`payments.Reserve`, `channels.ReserveDeposit`, `channels.ReserveVoucher`) run a deadlock or serialization victim again (`store.InTxRetry`, 3 attempts; `TestInTxRetryRunsDeadlockVictimAgain`). ADR-0004 documents the order and the residual cycle with the indexer.
+
+### Changed
+- README: a new top (one sentence, five invariants linked to their tests, two load numbers labelled mock facilitator / dev laptop, the Rust repository, the upstream status), a `make demo` section, and the I8 ledger benchmark. One wallet now holds at about 300–335 postings/s with 0 to 300 000 earlier deposits; in the same session v0.0.8 fell from about 325 to 51. `fund` and `cycle` with 16 wallets are within noise of v0.0.8 over three interleaved runs each. Raw outputs in `loadtest/results/2026-12-09/`.
+- `docs/iterations.md` is now an English translation, condensed, with the status of every iteration and links to the releases; the original Russian plan moved unchanged to `docs/ru/iterations.md`. The remaining Russian text in `docs/` and the code (an ADR quote, a CHANGELOG entry, a test string) is in English.
+- ADR-0004: the balance projection replaces "balances are computed with `sum()`". Threat model: a row for the projection.
+- `deploy/e2e-batch/compose.yaml`: the hub image (`HUB_IMAGE`) and the hub ports (`E2E_BATCH_HUB_PORT`, `E2E_BATCH_HUB_ADMIN_PORT`) are configurable, so `make demo` and `make e2e-batch` can run side by side. Defaults are unchanged.
+- `loadtest` comments: holds read the projection, so `-history`/`-prefill` now check that history does not slow a hold down.
+
 ## [v0.0.8] - 2026-12-09 — I7: Observability, load tests, threat model
 
 I7: observability, load tests and the final threat-model pass.
@@ -176,7 +213,7 @@ I5: thin MCP server over the agent API.
   - `cmd/spendgate-mcp` `TestBuild`, `TestConfigGatewayURLPrecedence`.
   - `test/e2e` `TestGatewayAgentReadEndpoints`.
   - `test/e2e` `TestMCPPayThroughGateway`: real gateway, Postgres, simulated chain, SDK facilitator and seller. Pay via the tool, an identical repeat does not pay, `get_budget` goes from held to spent at finality, a pricier purchase gets `approval_required`, self-approval through `request_mandate` arguments or `pay` to the admin API fails, then a human approves and the same call pays. The key appears in no result.
-- Docs: README "Use with Claude Code" (`claude mcp add`, `.mcp.json`, the idempotency trade-off, `payment_sent`, untrusted seller content, key handling); threat model rows for a prompt-injected agent that tries to approve its own mandate or exfiltrate the key, for duplicate tool calls, and for cross-agent reads; И5 checklist in `docs/iterations.md`.
+- Docs: README "Use with Claude Code" (`claude mcp add`, `.mcp.json`, the idempotency trade-off, `payment_sent`, untrusted seller content, key handling); threat model rows for a prompt-injected agent that tries to approve its own mandate or exfiltrate the key, for duplicate tool calls, and for cross-agent reads; I5 checklist in `docs/iterations.md`.
 
 ## [v0.0.4] - 2026-12-09 — I3: Policy engine and mandates
 
@@ -441,7 +478,8 @@ Code scope of I1 is complete. The upstream draft PR (onchain check of default-as
 ### Verified
 - `x402BatchSettlement` is deployed on Polygon Amoy at `0x4020074e9dF2ce1deE5A9C1b5c3f541D02a10003` (`eth_getCode` non-empty, 2026-12-08).
 
-[Unreleased]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.8...HEAD
+[Unreleased]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.1.0...HEAD
+[v0.1.0]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.8...v0.1.0
 [v0.0.8]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.7...v0.0.8
 [v0.0.7]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.6...v0.0.7
 [v0.0.6]: https://github.com/NikitaMakovey/x402-spend-gateway/compare/v0.0.5...v0.0.6

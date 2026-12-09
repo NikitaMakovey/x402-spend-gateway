@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -378,4 +379,38 @@ func TestReconcileUnrecordedInflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireKinds(t, r.reconcile(t, recon.Window{}))
+}
+
+// ledger_projection_drift: the account balance projection (which holds read
+// instead of summing the wallet's history) no longer equals the entries.
+// Only a superuser with the triggers disabled can do this; recon must still
+// notice. The tampering is undone the same way afterwards.
+func TestReconcileLedgerProjectionDrift(t *testing.T) {
+	r := newReconEnv(t, gwOptions{})
+	requireKinds(t, r.reconcile(t, recon.Window{}))
+	tamper := func(delta int64) {
+		t.Helper()
+		ctx := context.Background() // also from Cleanup, after t.Context is done
+		if err := store.InTx(ctx, r.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `
+				UPDATE ledger_account_balances b SET balance = balance + $1
+				FROM ledger_accounts a WHERE a.id = b.account_id AND a.code = $2 AND a.network = $3 AND a.asset = $4`,
+				delta, ledger.WalletAccount(r.chain.Agent.Address), r.asset.Network, r.asset.Token.Bytes())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tamper(5)
+	t.Cleanup(func() { tamper(-5) })
+	rep := r.reconcile(t, recon.Window{})
+	requireKinds(t, rep, recon.KindLedgerProjectionDrift)
+	d := rep.Discrepancies[0].Details
+	if d["account"] != ledger.WalletAccount(r.chain.Agent.Address) || d["ledger"] != fmt.Sprint(testchain.DefaultAgentFunds) ||
+		d["projected"] != fmt.Sprint(testchain.DefaultAgentFunds+5) {
+		t.Fatalf("details = %v", d)
+	}
 }

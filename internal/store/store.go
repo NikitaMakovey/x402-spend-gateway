@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math/big"
+	"time"
 
 	"github.com/exaring/otelpgx"
 	"github.com/jackc/pgx/v5"
@@ -58,6 +59,41 @@ type TxBeginner interface {
 // example, void an intent that was signed meanwhile.
 func InTx(ctx context.Context, db TxBeginner, fn func(pgx.Tx) error) error {
 	return pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
+}
+
+// RetryAttempts is how many times InTxRetry runs a transaction that the
+// server aborted as a deadlock or a serialization failure.
+const RetryAttempts = 3
+
+// InTxRetry is InTx, run again (up to RetryAttempts in all) when the server
+// aborts the transaction as a deadlock victim or a serialization failure
+// (IsRetryable): the transaction rolled back, so running it again is safe
+// as long as fn only talks to the database and resets whatever it captures
+// at its start. The request path's reservations use it: since migration
+// 00008 every ledger write holds row locks on the balance projection until
+// COMMIT, and the lock order (ADR-0004) leaves rare cycles with the
+// indexer's range transaction.
+func InTxRetry(ctx context.Context, db TxBeginner, fn func(pgx.Tx) error) error {
+	var err error
+	for attempt := 1; ; attempt++ {
+		err = InTx(ctx, db, fn)
+		if err == nil || !IsRetryable(err) || attempt == RetryAttempts {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(time.Duration(attempt) * 10 * time.Millisecond):
+		}
+	}
+}
+
+// IsRetryable reports whether err is a deadlock (40P01) or a serialization
+// failure (40001): the server rolled the transaction back, and the same
+// transaction may succeed when run again.
+func IsRetryable(err error) bool {
+	pgErr, ok := PgError(err)
+	return ok && (pgErr.Code == CodeDeadlockDetected || pgErr.Code == CodeSerializationFailure)
 }
 
 // Open connects a pool and pings the server. Queries are traced with
@@ -134,6 +170,8 @@ const (
 	CodeUniqueViolation       = "23505"
 	CodeCheckViolation        = "23514"
 	CodeInsufficientPrivilege = "42501" // append-only and immutability triggers
+	CodeDeadlockDetected      = "40P01"
+	CodeSerializationFailure  = "40001"
 )
 
 // PgError returns the *pgconn.PgError wrapped in err, if any.

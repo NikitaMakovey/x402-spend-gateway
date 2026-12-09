@@ -18,7 +18,13 @@
 // the wallet advisory lock (deposits), then intents. payments.Reserve never
 // locks a channel row, and nothing takes a channel row after any of the
 // others, so the exact path's order (agent, budget, counterparty, wallet)
-// has no cycle with this one.
+// has no cycle with this one. Since migration 00008 every ledger write also
+// locks the balance projection rows of its accounts (wallet:, escrow:,
+// escrow_held:) until COMMIT; they come last. The indexer's range
+// transaction can still take a wallet row (a refund) before another
+// channel or budget row; the server aborts such a cycle as a deadlock, the
+// indexer retries the range and the reservations here run through
+// store.InTxRetry (ADR-0004, lock order).
 package channels
 
 import (

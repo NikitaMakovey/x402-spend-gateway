@@ -14,7 +14,7 @@ How money moves in the scheme, as far as the buyer is concerned:
 
 The seller reports `extra.chargedAmount` and `channelState.chargedCumulativeAmount` in `PAYMENT-RESPONSE`, and corrective 402s carry a `chargedCumulativeAmount` the client adopts. All of that is seller input. The SDK client builds the next voucher as `chargedCumulativeAmount + amount` from that input, so the ceilings we sign are partly seller-steered; what the seller can take is bounded only by the highest ceiling we signed.
 
-The plan (iterations.md §4, "Учёт batch-settlement") fixed the outline: the deposit is not a spend (separate escrow limit, the daily limit is not reduced); the gateway keeps its own high-water mark of the signed ceiling and never trusts `chargedCumulativeAmount`; the hold is the increment of that mark and the daily limit counts increments; claims post `escrow → expense:{origin}`; refund and withdraw return the remainder; `claimed ≤ signed_ceiling`. Invariant I13: the channel ceiling never decreases and the channel hold equals `ceiling − claimed`. This ADR makes that precise and decides when a voucher increment is posted.
+The plan (iterations.md §4, "Batch-settlement accounting") fixed the outline: the deposit is not a spend (separate escrow limit, the daily limit is not reduced); the gateway keeps its own high-water mark of the signed ceiling and never trusts `chargedCumulativeAmount`; the hold is the increment of that mark and the daily limit counts increments; claims post `escrow → expense:{origin}`; refund and withdraw return the remainder; `claimed ≤ signed_ceiling`. Invariant I13: the channel ceiling never decreases and the channel hold equals `ceiling − claimed`. This ADR makes that precise and decides when a voucher increment is posted.
 
 ## Decision
 
@@ -88,7 +88,7 @@ The gateway never signs a ceiling above `committed` (the reservation refuses it;
 
 ### Concurrency and lock order
 - One request per channel at a time: a lease on the channel row (`lease_token`, `lease_until`) spans "build payload → send → record response", like the idempotency lock spans the outbound call. The hub enforces the same rule (`channel_busy`).
-- Lock order: channel row, then the wallet advisory lock (deposits) or the budget and counterparty rows (holds, claims, releases). `payments.Reserve` never locks a channel row, and nothing locks a budget row before a channel row, so the existing order (budget → counterparty → mandate → intent) has no cycle with it.
+- Lock order: channel row, then the wallet advisory lock (deposits) or the budget and counterparty rows (holds, claims, releases). `payments.Reserve` never locks a channel row, and nothing locks a budget row before a channel row, so the existing order (budget → counterparty → mandate → intent) has no cycle with it. Since I8 the balance projection rows (`wallet:`, `escrow:`, `escrow_held:`) are locked by every ledger write until COMMIT and come last; the residual cycle with the indexer's range transaction and its handling are in ADR-0004 (lock order).
 
 ### Finality and the indexer
 - Claims, refunds, withdrawals and deposit execution are taken only from finalized blocks, in the indexer's range transaction, idempotently by `external_ref = bs:{kind}:{chainId}:0x{tx}:{logIndex}[:{period}]` (I5, I8). `Claimed`, `Deposited`, `Refunded`, `WithdrawInitiated`, `WithdrawFinalized` and `ChannelClosed` of the canonical contract are indexed for the agents' channel ids (topic 1).

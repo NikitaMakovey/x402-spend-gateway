@@ -21,8 +21,9 @@
 // of each posting transaction.
 //
 // Wallets start empty unless -prefill N gives each N earlier one-unit
-// deposits (loadtest/history): a hold sums the wallet's whole history, so
-// a long-lived wallet holds more slowly than a fresh one.
+// deposits (loadtest/history), to check that a long-lived wallet holds as
+// fast as a fresh one (the hold reads the balance projection, not the sum
+// of the wallet's history).
 package main
 
 import (

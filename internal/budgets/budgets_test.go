@@ -192,6 +192,72 @@ func TestProjectionIsWrittenOnlyByTheLedger(t *testing.T) {
 	}
 }
 
+// TestProjectionGuardedAgainstServingRole: a role that owns nothing, even
+// with UPDATE on every column of budgets (more than ADR-0004 grants), cannot
+// move spent/held from a trigger of its own on a temporary table (trigger
+// depth 2, which the guard alone used to accept), nor attach the projection
+// functions to one; its normal holds still project (the projection runs as
+// the owner).
+func TestProjectionGuardedAgainstServingRole(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	f.tx(t, func(tx pgx.Tx) error {
+		_, err := f.hold(ctx, tx, 10, 100, &f.day)
+		return err
+	})
+	conn := pgtest.RoleConn(t, append(pgtest.ServingRoleGrants, `GRANT UPDATE ON budgets, counterparty_usage TO {role}`)...)
+	denied := func(what string, err error) {
+		t.Helper()
+		if !store.IsConstraint(err, store.CodeInsufficientPrivilege, "") {
+			t.Errorf("%s: err = %v, want insufficient_privilege", what, err)
+		}
+	}
+	_, err := conn.Exec(ctx, `UPDATE budgets SET held = 0 WHERE agent_id = $1`, f.agent.ID)
+	denied("direct update", err)
+	if _, err := conn.Exec(ctx, `
+		CREATE FUNCTION pg_temp.reset() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			UPDATE public.budgets SET spent = 0, held = 0;
+			UPDATE public.counterparty_usage SET spent = 0, held = 0;
+			RETURN NULL;
+		END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `CREATE TEMP TABLE poke (x int)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `CREATE TRIGGER poke AFTER INSERT ON poke FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.reset()`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = conn.Exec(ctx, `INSERT INTO poke VALUES (1)`)
+	denied("reset from a temporary table's trigger", err)
+	for _, fn := range []string{"budgets_project", "budgets_project_channel"} {
+		_, err := conn.Exec(ctx, `CREATE TRIGGER p_`+fn+` AFTER INSERT ON poke FOR EACH ROW EXECUTE FUNCTION public.`+fn+`()`)
+		denied("attach "+fn, err)
+	}
+
+	// Normal holds, as a role with exactly the serving role's grants
+	// (UPDATE on limit_amount and updated_at only): the budget moves.
+	serving := pgtest.RoleConn(t, pgtest.ServingRoleGrants...)
+	if err := pgx.BeginFunc(ctx, serving, func(tx pgx.Tx) error {
+		_, err := f.hold(ctx, tx, 15, 100, &f.day)
+		return err
+	}); err != nil {
+		t.Fatalf("hold as the serving role: %v", err)
+	}
+	var spent, held int64
+	if err := f.pool.QueryRow(ctx, `SELECT spent::bigint, held::bigint FROM budgets WHERE agent_id = $1`, f.agent.ID).Scan(&spent, &held); err != nil {
+		t.Fatal(err)
+	}
+	if spent != 0 || held != 25 {
+		t.Fatalf("budget spent %d held %d, want 0 and 25", spent, held)
+	}
+	drift, err := budgets.Reconcile(ctx, f.pool, f.agent.ID)
+	if err != nil || len(drift) != 0 {
+		t.Fatalf("reconcile: %v %v", drift, err)
+	}
+}
+
 // Reconcile is empty for a consistent projection and reports a drift
 // injected with the guard disabled (inside a rolled-back transaction).
 func TestReconcileDetectsDrift(t *testing.T) {

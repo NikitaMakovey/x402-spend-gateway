@@ -38,6 +38,11 @@
 //     the chain at the cursor block (the poller saw a newer finalized head
 //     than the indexer). Everything else that makes the two differ is drift.
 //
+//   - ledger_projection_drift: an account's row in the balance projection
+//     (ledger_account_balances, which holds read on the money path)
+//     differs from the sum of the account's entries; checked over the
+//     whole ledger of the network on every run.
+//
 // Chain-side checks cover the block range of the window; ledger-side checks
 // (posted_not_onchain, stuck_submitted) cover the time window when one is
 // given, all intents of the network otherwise. Balances are always compared
@@ -96,6 +101,10 @@ const (
 	KindChannelOverclaim      Kind = "channel_overclaim"
 	KindChannelBalanceDrift   Kind = "channel_balance_drift"
 	KindChannelUnknownDeposit Kind = "channel_unknown_deposit"
+	// KindLedgerProjectionDrift: a row of the account balance projection
+	// (ledger_account_balances, migration 00008) differs from the sum of
+	// the account's entries.
+	KindLedgerProjectionDrift Kind = "ledger_projection_drift"
 )
 
 // Defaults.
@@ -326,6 +335,7 @@ func (s *snapshot) read(ctx context.Context, w Window) error {
 	}
 	for _, check := range []func(context.Context) error{
 		s.authorizations, s.plainOutflows, s.inflows, s.readPosts, s.stuck, s.readBalances, s.readChannels,
+		s.projection,
 	} {
 		if err := check(ctx); err != nil {
 			return err
@@ -775,6 +785,24 @@ func (s *snapshot) stuck(ctx context.Context) error {
 		}})
 	}
 	return rows.Err()
+}
+
+// projection checks the account balance projection against the entries of
+// the network's accounts, on the run's snapshot (ledger_projection_drift).
+func (s *snapshot) projection(ctx context.Context) error {
+	drift, err := ledger.CheckProjection(ctx, s.tx, s.r.Network)
+	if err != nil {
+		return err
+	}
+	for _, d := range drift {
+		details := map[string]any{
+			"account": d.Account, "token": strings.ToLower(d.Asset.Token.Hex()), "missing": d.Missing,
+			"projected": d.Projected.String(), "projected_entries": d.ProjectedEntries,
+			"ledger": d.Ledger.String(), "ledger_entries": d.LedgerEntries,
+		}
+		s.add(Discrepancy{Kind: KindLedgerProjectionDrift, Details: details})
+	}
+	return nil
 }
 
 type ledgerBalance struct {

@@ -47,7 +47,7 @@ func ReserveDeposit(ctx context.Context, db store.TxBeginner, r DepositRequest) 
 		return uuid.Nil, fmt.Errorf("%w: deposit amount must be positive", ErrMismatch)
 	}
 	var depositID uuid.UUID
-	err := store.InTx(ctx, db, func(tx pgx.Tx) error {
+	err := store.InTxRetry(ctx, db, func(tx pgx.Tx) error {
 		ch, in, rules, err := begin(ctx, tx, r.ChannelID, r.IntentID)
 		if err != nil {
 			return err
@@ -155,7 +155,7 @@ func ReserveVoucher(ctx context.Context, db store.TxBeginner, r VoucherRequest) 
 		return Voucher{}, fmt.Errorf("%w: ceiling must be positive and attempt 1 or 2", ErrMismatch)
 	}
 	var v Voucher
-	err := store.InTx(ctx, db, func(tx pgx.Tx) error {
+	err := store.InTxRetry(ctx, db, func(tx pgx.Tx) error {
 		ch, in, rules, err := begin(ctx, tx, r.ChannelID, r.IntentID)
 		if err != nil {
 			return err
@@ -325,7 +325,9 @@ type holdSpec struct {
 // the counters as they will commit.
 func rebalance(ctx context.Context, tx pgx.Tx, ch Channel, hold *holdSpec, releaseSource string) error {
 	target := ch.Exposure()
-	current, err := ledger.Balance(ctx, tx, ledger.EscrowHeldAccount(ch.ID), ch.Asset())
+	// The projection row, not a sum over the channel's history (every
+	// voucher adds entries); the channel row lock serializes its writers.
+	current, err := ledger.ProjectedBalance(ctx, tx, ledger.EscrowHeldAccount(ch.ID), ch.Asset())
 	if err != nil {
 		return err
 	}

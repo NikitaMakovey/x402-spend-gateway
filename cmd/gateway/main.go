@@ -5,7 +5,7 @@
 //	spendgate admin-key-create -name N create an admin API key; prints it once
 //	spendgate admin-key-list           list admin keys (names, ids, created, revoked)
 //	spendgate admin-key-revoke -name N revoke the unrevoked admin key named N
-//	spendgate budgets-reconcile        compare the budget projection with the ledger; exit 1 on drift
+//	spendgate budgets-reconcile        compare the budget and balance projections with the ledger; exit 1 on drift
 //	spendgate agent-create -name N     register an agent paying from the signer wallet; prints its API key once
 //	spendgate fund -amount A -ref R    record a deposit into the signer wallet in the ledger
 //	spendgate indexer run [-once]      index the finalized chain (also part of serve, INDEXER_ENABLED)
@@ -406,8 +406,10 @@ func adminKeyRevoke(ctx context.Context, db store.DBTX, name string, stdout io.W
 }
 
 // errDrift: budgets-reconcile found a difference (exit status 1).
-var errDrift = errors.New("budgets-reconcile: the budget projection differs from the ledger")
+var errDrift = errors.New("budgets-reconcile: a projection (budgets or account balances) differs from the ledger")
 
+// It also checks the account balance projection (migration 00008) against
+// the entries.
 func budgetsReconcile(ctx context.Context, db store.DBTX, stdout io.Writer) error {
 	drift, err := budgets.Reconcile(ctx, db, uuid.Nil)
 	if err != nil {
@@ -418,10 +420,19 @@ func budgetsReconcile(ctx context.Context, db store.DBTX, stdout io.Writer) erro
 			return err
 		}
 	}
-	if len(drift) > 0 {
-		return fmt.Errorf("%w (%d rows)", errDrift, len(drift))
+	proj, err := ledger.CheckProjection(ctx, db, "")
+	if err != nil {
+		return err
 	}
-	_, err = fmt.Fprintln(stdout, "budgets match the ledger")
+	for _, d := range proj {
+		if _, err := fmt.Fprintln(stdout, d); err != nil {
+			return err
+		}
+	}
+	if len(drift)+len(proj) > 0 {
+		return fmt.Errorf("%w (%d budget rows, %d balance rows)", errDrift, len(drift), len(proj))
+	}
+	_, err = fmt.Fprintln(stdout, "budgets and account balances match the ledger")
 	return err
 }
 

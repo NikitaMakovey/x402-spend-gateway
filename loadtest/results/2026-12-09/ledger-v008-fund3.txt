@@ -1,0 +1,10 @@
+host: Apple M1 Pro, 8 cores (6 performance + 2 efficiency), 16 GiB RAM, macOS 27.0.1
+docker: Docker Desktop, 8 CPUs, 8218316800 bytes
+postgres: 17.12, data on tmpfs (no disk fsync cost)
+ledgerbench mode=cycle workers=16 wallets=16 prefill=0 duration=20s
+  postings: 14186  (709 postings/s; 2 entries each)
+  payments: 7093  (355 payments/s: intent, hold, post)
+  posting transaction latency: p50 17.68ms  p95 29.91ms  p99 46.84ms  max 182.87ms
+ledgerbench mode=fund workers=16 wallets=16 prefill=0 duration=20s
+  postings: 25089  (1254 postings/s; 2 entries each)
+  posting transaction latency: p50 11.63ms  p95 20.04ms  p99 28.98ms  max 99.88ms

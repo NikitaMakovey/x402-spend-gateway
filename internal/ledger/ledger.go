@@ -18,6 +18,15 @@
 // entries can only be added by the database transaction that created their
 // ledger transaction.
 //
+// Balances of the per-agent and per-channel asset accounts (wallet, held,
+// escrow, escrow_held) are also kept in ledger_account_balances, a
+// projection that triggers update in the database transaction that writes
+// the entries (migration 00008). Hold and LockWallet read the available
+// balance from it, so their cost does not grow with the wallet's history;
+// the database refuses a transaction that leaves a projected account below
+// zero (ledger_no_overdraft, at COMMIT), and CheckProjection proves the
+// projection equals the sum of the entries. Balance always sums the entries.
+//
 // The database also ties the ledger to the intents, checked at COMMIT: a hold
 // is held:{agent} Dr / wallet:{agent wallet} Cr for exactly the intent's
 // amount; a post or void mirrors the hold and commits together with the
@@ -380,6 +389,13 @@ func checkAmount(v *big.Int) error {
 	return nil
 }
 
+// IsOverdraft reports whether err is the database refusing a transaction
+// that leaves a wallet, held or escrow account below zero (returned by
+// COMMIT: the check is deferred).
+func IsOverdraft(err error) bool {
+	return store.IsConstraint(err, store.CodeCheckViolation, "ledger_no_overdraft")
+}
+
 // Balance returns the balance of an account on its normal side (debits minus
 // credits for wallet/held/expense, credits minus debits for equity). An
 // account that does not exist yet has balance zero.
@@ -397,11 +413,38 @@ func Balance(ctx context.Context, q store.DBTX, code string, asset Asset) (*big.
 	return normalize(n, normalSide(code))
 }
 
+// ProjectedBalance is Balance read from ledger_account_balances for a
+// projected account (wallet, held, escrow, escrow_held): one row, whatever
+// the account's history. Use it on the request path, under the lock that
+// serializes the account's writers; Balance stays the sum of the entries.
+// An account that is not projected, or does not exist yet, is summed.
+func ProjectedBalance(ctx context.Context, q store.DBTX, code string, asset Asset) (*big.Int, error) {
+	var n pgtype.Numeric
+	err := q.QueryRow(ctx, `
+		SELECT b.balance FROM ledger_accounts a JOIN ledger_account_balances b ON b.account_id = a.id
+		WHERE a.code = $1 AND a.network = $2 AND a.asset = $3`,
+		code, asset.Network, asset.Token.Bytes()).Scan(&n)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Balance(ctx, q, code, asset)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("ledger: projected balance %s: %w", code, err)
+	}
+	return normalize(n, normalSide(code))
+}
+
+// accountBalance reads a projected account's balance from
+// ledger_account_balances (one row, whatever the account's history), and
+// sums the entries of an account that is not projected.
 func accountBalance(ctx context.Context, q store.DBTX, accountID int64, side Side) (*big.Int, error) {
 	var n pgtype.Numeric
 	err := q.QueryRow(ctx, `
-		SELECT coalesce(sum(CASE direction WHEN 'debit' THEN amount ELSE -amount END), 0)
-		FROM ledger_entries WHERE account_id = $1`, accountID).Scan(&n)
+		SELECT balance FROM ledger_account_balances WHERE account_id = $1`, accountID).Scan(&n)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = q.QueryRow(ctx, `
+			SELECT coalesce(sum(CASE direction WHEN 'debit' THEN amount ELSE -amount END), 0)
+			FROM ledger_entries WHERE account_id = $1`, accountID).Scan(&n)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("ledger: balance of account %d: %w", accountID, err)
 	}

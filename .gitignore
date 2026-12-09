@@ -19,3 +19,7 @@ keystore*.json
 /loadtest/out/
 # rapid failure files (property tests write them on failure; replay with -rapid.failfile)
 testdata/rapid/
+# make demo (scripts/demo.sh): logs and generated agent keys; hub checkout clone
+/demo/out/
+/.cache/
+/demo.gif

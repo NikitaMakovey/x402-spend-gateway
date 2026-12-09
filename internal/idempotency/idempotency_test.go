@@ -131,7 +131,7 @@ func TestMismatchedRequest(t *testing.T) {
 
 func TestInvalidKey(t *testing.T) {
 	e := newEnv(t)
-	for _, key := range []string{"", "has space", "tab\t", strings.Repeat("x", 256), "ключ"} {
+	for _, key := range []string{"", "has space", "tab\t", strings.Repeat("x", 256), "clé"} {
 		if _, _, err := e.begin(t, key, hashA); !errors.Is(err, idempotency.ErrInvalidKey) {
 			t.Errorf("Begin(%q): %v, want ErrInvalidKey", key, err)
 		}

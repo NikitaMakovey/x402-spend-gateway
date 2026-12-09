@@ -1,5 +1,5 @@
 .PHONY: up down test db-test migrate lint build run contracts contracts-batch e2e e2e-batch e2e-batch-up e2e-batch-down \
-	load bench-ledger load-down obs-up obs-down obs-check
+	demo demo-down load bench-ledger load-down obs-up obs-down obs-check
 
 up:
 	docker compose up -d --wait
@@ -38,17 +38,21 @@ e2e:
 # x402-batch-settlement-rs checkout) in docker; the gateway runs in the test.
 # 1000 paid requests -> exactly one claim; books == hub == chain; recon clean.
 #   HUB_REPO_DIR=/path/to/x402-batch-settlement-rs make e2e-batch
-# E2E_BATCH_KEEP=1 leaves the stack up afterwards; E2E_BATCH_PG_PORT and
-# E2E_BATCH_ANVIL_PORT move Postgres and anvil off 55432 and 8545;
+# E2E_BATCH_KEEP=1 leaves the stack up afterwards; E2E_BATCH_PG_PORT,
+# E2E_BATCH_ANVIL_PORT, E2E_BATCH_HUB_PORT and E2E_BATCH_HUB_ADMIN_PORT move
+# Postgres, anvil and the hub off 55432, 8545, 8402 and 8403;
 # FOUNDRY_IMAGE overrides the digest-pinned foundry image. A failed run
 # prints the stack's logs before tearing it down.
 HUB_REPO_DIR ?= $(abspath $(CURDIR)/../x402-batch-settlement-rs)
 E2E_BATCH_PG_PORT ?= 55432
 E2E_BATCH_ANVIL_PORT ?= 8545
+E2E_BATCH_HUB_PORT ?= 8402
+E2E_BATCH_HUB_ADMIN_PORT ?= 8403
 E2E_BATCH_HUB_ADMIN_TOKEN ?= e2e-admin-token
 E2E_BATCH_HUB_FACILITATOR_TOKEN ?= e2e-facilitator-token
 E2E_BATCH_COMPOSE := HUB_REPO_DIR=$(HUB_REPO_DIR) E2E_BATCH_PG_PORT=$(E2E_BATCH_PG_PORT) \
-	E2E_BATCH_ANVIL_PORT=$(E2E_BATCH_ANVIL_PORT) E2E_BATCH_HUB_ADMIN_TOKEN=$(E2E_BATCH_HUB_ADMIN_TOKEN) \
+	E2E_BATCH_ANVIL_PORT=$(E2E_BATCH_ANVIL_PORT) E2E_BATCH_HUB_PORT=$(E2E_BATCH_HUB_PORT) \
+	E2E_BATCH_HUB_ADMIN_PORT=$(E2E_BATCH_HUB_ADMIN_PORT) E2E_BATCH_HUB_ADMIN_TOKEN=$(E2E_BATCH_HUB_ADMIN_TOKEN) \
 	E2E_BATCH_HUB_FACILITATOR_TOKEN=$(E2E_BATCH_HUB_FACILITATOR_TOKEN) \
 	docker compose -f $(CURDIR)/deploy/e2e-batch/compose.yaml
 e2e-batch-up:
@@ -59,8 +63,8 @@ e2e-batch-down:
 	$(E2E_BATCH_COMPOSE) down -v
 e2e-batch: e2e-batch-up
 	status=0; \
-	E2E_BATCH_RPC_URL=http://127.0.0.1:$(E2E_BATCH_ANVIL_PORT) E2E_BATCH_HUB_URL=http://127.0.0.1:8402 \
-	E2E_BATCH_HUB_ADMIN_URL=http://127.0.0.1:8403 E2E_BATCH_HUB_ADMIN_TOKEN=$(E2E_BATCH_HUB_ADMIN_TOKEN) \
+	E2E_BATCH_RPC_URL=http://127.0.0.1:$(E2E_BATCH_ANVIL_PORT) E2E_BATCH_HUB_URL=http://127.0.0.1:$(E2E_BATCH_HUB_PORT) \
+	E2E_BATCH_HUB_ADMIN_URL=http://127.0.0.1:$(E2E_BATCH_HUB_ADMIN_PORT) E2E_BATCH_HUB_ADMIN_TOKEN=$(E2E_BATCH_HUB_ADMIN_TOKEN) \
 	E2E_BATCH_HUB_FACILITATOR_TOKEN=$(E2E_BATCH_HUB_FACILITATOR_TOKEN) \
 	E2E_BATCH_DATABASE_URL="postgres://spendgate:spendgate@127.0.0.1:$(E2E_BATCH_PG_PORT)/spendgate?sslmode=disable" \
 	E2E_BATCH_RESTART_CMD="$(E2E_BATCH_COMPOSE) restart hub" \
@@ -68,6 +72,18 @@ e2e-batch: e2e-batch-up
 	if [ $$status -ne 0 ]; then $(E2E_BATCH_COMPOSE) logs --no-color; fi; \
 	if [ -z "$(E2E_BATCH_KEEP)" ]; then $(E2E_BATCH_COMPOSE) down -v; fi; \
 	exit $$status
+
+# The narrated money-invariants demo (I8): the e2e-batch stack as compose
+# project x402-demo (DEMO_PROJECT) on its own ports (Postgres 55450, anvil 8555, hub
+# 8412/8413), the demo program (demo/) on top. Offline once the images and Go
+# modules are present; the hub image is built once from HUB_REPO_DIR (or a
+# clone of x402-batch-settlement-rs at HUB_REF) and reused. ~1.5-2 min warm.
+# DEMO_KEEP=1 leaves the stack up (make demo-down removes it); DEMO_PACE=1s
+# pauses after each PASS (recordings: docs/demo.tape). See scripts/demo.sh.
+demo:
+	scripts/demo.sh
+demo-down:
+	scripts/demo.sh down
 
 # Load tests (I7): k6 against the gateway's POST /v1/fetch, with the demo
 # seller and a mock facilitator (no chain) in loadtest/loadenv, Postgres in

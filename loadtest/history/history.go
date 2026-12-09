@@ -1,12 +1,13 @@
 // Package history gives load-test wallets a ledger history, so benchmarks
 // can measure a long-lived wallet instead of a fresh one.
 //
-// A hold reads the wallet's balance as the sum of all its ledger entries
-// (ledger.Hold, under the wallet's advisory lock and the agent's budget row
-// lock), so its cost grows with the wallet's history. A fresh wallet hides
-// that: Prefill adds n one-unit deposits ("fund" postings, two entries each)
-// to a wallet whose accounts already exist, through the ledger tables and
-// their triggers (balanced per transaction, append-only).
+// Since migration 00008 a hold reads the wallet's balance from the
+// ledger_account_balances projection (one row, kept by a trigger), so its
+// cost should not grow with history; before it, a hold summed every entry
+// of the wallet. A fresh wallet would hide a regression: Prefill adds n
+// one-unit deposits ("fund" postings, two entries each) to a wallet whose
+// accounts already exist, through the ledger tables and their triggers
+// (balanced per transaction, append-only, projection updated).
 package history
 
 import (

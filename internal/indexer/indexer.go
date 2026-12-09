@@ -690,6 +690,7 @@ func (ix *Indexer) indexRange(ctx context.Context, chainID *big.Int, c cursor, f
 				return err
 			}
 		}
+		var inflows []Event
 		for _, e := range evs {
 			inserted, err := insertEvent(ctx, tx, chainID, e)
 			if err != nil {
@@ -706,13 +707,7 @@ func (ix *Indexer) indexRange(ctx context.Context, chainID *big.Int, c cursor, f
 				}
 			case e.Kind == KindTransfer && ix.RecordDeposits && wallets[e.To] && !wallets[e.From] && !fromContract(e.From) &&
 				e.Value.Sign() > 0:
-				ok, err := recordDeposit(ctx, tx, chainID, ix.Network, e)
-				if err != nil {
-					return err
-				}
-				if ok {
-					deposits++
-				}
+				inflows = append(inflows, e)
 			}
 		}
 		// After the token events: a deposit is matched with the
@@ -724,6 +719,20 @@ func (ix *Indexer) indexRange(ctx context.Context, chainID *big.Int, c cursor, f
 			}
 			if inserted {
 				events++
+			}
+		}
+		// Wallet funding last. A fund locks the wallet's balance projection
+		// row until COMMIT; taken before the channel events, it would be
+		// held while this transaction waits for a channel row or a budget
+		// row, which a request-path deposit or hold may hold while it waits
+		// for the same wallet row (a deadlock; ADR-0004, lock order).
+		for _, e := range inflows {
+			ok, err := recordDeposit(ctx, tx, chainID, ix.Network, e)
+			if err != nil {
+				return err
+			}
+			if ok {
+				deposits++
 			}
 		}
 		tag, err := tx.Exec(ctx, `

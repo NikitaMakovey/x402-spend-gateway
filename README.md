@@ -2,7 +2,15 @@
 
 [![go](https://github.com/NikitaMakovey/x402-spend-gateway/actions/workflows/go.yml/badge.svg)](https://github.com/NikitaMakovey/x402-spend-gateway/actions/workflows/go.yml)
 
-Buyer-side spend gateway for x402 agents: spending policies, human-approved mandates, a double-entry ledger, and onchain reconciliation, targeting Polygon (Amoy testnet first).
+A buyer-side spend gateway for x402 agents: it enforces budgets and human-approved mandates before anything is signed, books every payment in a double-entry Postgres ledger, and reconciles that ledger against the finalized chain (Polygon; Amoy first). Each invariant has a test:
+
+- **No overspend under concurrency:** `spent + held ≤ limit`, with 100 concurrent paid requests against one budget ([`TestGatewayConcurrentFetchesRespectDailyLimit`](test/e2e/policy_test.go#L402)).
+- **Exactly once under retries and crashes:** the nonce and the hold are committed before the signature, and a retry with the same `Idempotency-Key` never creates a second nonce or hold ([`TestGatewayRetriesProperty`](test/e2e/gateway_test.go#L1184)).
+- **Balanced, append-only ledger:** every ledger transaction balances per asset and balances always equal the sum of the entries ([`TestLedgerProperties`](internal/ledger/property_test.go#L25)); entries cannot be changed or deleted ([`TestAppendOnly`](internal/ledger/ledger_test.go#L704)).
+- **The ledger is checked against the chain:** posts only at finalized blocks, and a transfer made outside the gateway is reported ([`TestReconcileOnchainNoIntent`](test/e2e/recon_test.go#L194)).
+- **Batch settlement books what the chain claimed:** 1000 vouchers → 1 claim transaction, `claimed ≤ signed ceiling` ([`TestBatch1000VouchersOneClaim`](test/e2ebatch/batch_test.go#L722)).
+
+**331 paid req/s** across 32 agents and **~70 paid req/s** for a single agent, measured with a **mock facilitator on a dev laptop** ([load tests](#load-tests-mock-facilitator)). `make demo` shows the invariants on a local chain in about 1.5 minutes ([demo](#demo-make-demo)). Rust side (batch-settlement verifier and hub): [x402-batch-settlement-rs](https://github.com/NikitaMakovey/x402-batch-settlement-rs). Upstream contribution: prepared, not opened ([docs/upstream.md](docs/upstream.md)).
 
 > Built on the official [x402 Go SDK](https://github.com/x402-foundation/x402) (`go/v2`, pinned to v2.33.0).
 > Not affiliated with the x402 Foundation, Coinbase, or Polygon Labs.
@@ -16,7 +24,7 @@ The x402 SDK caps a single payment (`SpendControls`). Agents also need daily and
 | Iteration | Scope | State |
 |---|---|---|
 | I0 | Bootstrap: CI, `/healthz`, ADR-0001/0002 | done · [v0.0.1](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.1) |
-| I1 | Walking skeleton: e2e `exact` payment on SDK (simulated chain + EIP-3009 mock, SDK facilitator/seller/client), finality probe, ADR-0003 | done · [v0.0.2](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.2) (upstream PR pending) |
+| I1 | Walking skeleton: e2e `exact` payment on SDK (simulated chain + EIP-3009 mock, SDK facilitator/seller/client), finality probe, ADR-0003 | done · [v0.0.2](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.2) (upstream PR prepared, not opened: [docs/upstream.md](docs/upstream.md)) |
 | I2 | Gateway core: egress proxy, intents, idempotency, ledger hold/post/void, finality poller ([ADR-0004](docs/adr/0004-ledger-hold-post-void-idempotency.md)) | done · [v0.0.3](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.3) |
 | I3 | Policy engine + human-approved mandates, admin API, `spendctl` ([ADR-0005](docs/adr/0005-offchain-policy-vs-onchain-session-keys.md)) | done · [v0.0.4](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.4) |
 | I5 | Thin MCP server (`pay`, `get_budget`, `request_mandate`) for Claude Code and other agents | done · [v0.0.5](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.5) |
@@ -24,9 +32,38 @@ The x402 SDK caps a single payment (`SpendControls`). Agents also need daily and
 | R1 | Rust `batch-settlement` voucher verifier ([x402-batch-settlement-rs](https://github.com/NikitaMakovey/x402-batch-settlement-rs)) | [v0.0.1](https://github.com/NikitaMakovey/x402-batch-settlement-rs/releases/tag/v0.0.1) (separate repo) |
 | R2 | Gateway side of `batch-settlement`: channels, escrow accounting, contract indexing, `channel_overclaim` recon ([ADR-0007](docs/adr/0007-batch-settlement-channel-accounting.md)); Rust hub ([x402-batch-settlement-rs](https://github.com/NikitaMakovey/x402-batch-settlement-rs) `x402-batch-settlement-hub`) and the cross-repo e2e (`make e2e-batch`: 1000 vouchers → 1 claim) | [v0.0.7](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.7) + hub [v0.0.2](https://github.com/NikitaMakovey/x402-batch-settlement-rs/releases/tag/v0.0.2) |
 | I7 | Observability (OTel traces, Prometheus `/metrics` on the admin listener, Grafana/Jaeger stack), k6 load tests and a ledger benchmark against a mock facilitator ([numbers](#load-tests-mock-facilitator)), final threat-model pass | [v0.0.8](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.0.8) |
-| I8 | Publication: README top, `make demo`, v0.1.0 | next |
+| I8 | Publication: [`make demo`](#demo-make-demo) (offline, anvil + the Rust hub), account balance projection (holds no longer sum the wallet's history), README top, English docs, finality numbers ([draft](docs/blog/finality-draft.md)) | [v0.1.0](https://github.com/NikitaMakovey/x402-spend-gateway/releases/tag/v0.1.0) |
 
-Changelog: [CHANGELOG.md](CHANGELOG.md) · Full plan: [docs/iterations.md](docs/iterations.md) · Threat model: [docs/threat-model.md](docs/threat-model.md) · ADRs: [docs/adr](docs/adr)
+Changelog: [CHANGELOG.md](CHANGELOG.md) · Full plan: [docs/iterations.md](docs/iterations.md) ([original in Russian](docs/ru/iterations.md)) · Threat model: [docs/threat-model.md](docs/threat-model.md) · ADRs: [docs/adr](docs/adr)
+
+## Demo (`make demo`)
+
+`make demo` runs the money invariants live on a local chain, offline, and prints a PASS line for each check, which it verifies against Postgres and the chain:
+
+1. **Budget under a burst:** 100 concurrent paid requests against a budget for 5: exactly 5 × 200 and 95 × `403 policy_denied`, `spent` = the limit, and the seller received exactly 5 payments onchain, equal to `expense:{origin}` in the ledger.
+2. **`kill -9` mid-flight:** 20 paid requests go to a slow seller; the gateway is killed once at least 8 of them are signed and in flight, restarted, and the agent retries with the same `Idempotency-Key`s. Checked: every key gets a final answer that matches its intent (200: settled; 402, or 409 `intent_resolved` for a late retry: signed, unused, voided after `validBefore`; 409 `intent_resolved`: unsigned at the kill, voided by the recovery job); 20 keys → 20 intents → 20 holds → 20 nonces, exactly one post or void per intent; a signed intent is voided only once the chain's clock is past its `validBefore`; a "late seller" replays every stored signature with `transferWithAuthorization` and each one reverts; onchain transfers = settled intents.
+3. **batch-settlement:** 1000 paid requests → 1000 vouchers → **1 claim transaction** by the Rust hub. The expense booked equals the onchain `totalClaimed` delta, and claimed ≤ the signed ceiling.
+4. **Reconciliation:** a clean run; then a transfer signed with the agent key outside the gateway (`onchain_no_intent`, `wallet_balance_drift`); then a tampered balance projection (`ledger_projection_drift`).
+
+The stack is anvil (foundry, `--slots-in-an-epoch 1`, so `finalized` trails by 2 blocks) with MockUSDC (EIP-3009, `"USDC"/"2"`) and the official batch-settlement contracts at their CREATE2 addresses, Postgres, and the Rust hub ([x402-batch-settlement-rs](https://github.com/NikitaMakovey/x402-batch-settlement-rs) `v0.0.2`, seller and facilitator for batch-settlement). The `exact` sellers use the x402 SDK middleware and the SDK's exact facilitator with a local signer that sends `transferWithAuthorization` to anvil. The gateway runs as a separate process (with indexer, finality poller and recovery job) so it can be `kill -9`ed; it is the gateway packages wired as `spendgate serve` wires them, with demo timeouts and plain-HTTP egress to loopback, not the `spendgate` binary itself (`demo/gateway.go`). The stack is `deploy/e2e-batch/compose.yaml` under compose project `x402-demo` (`DEMO_PROJECT`) on its own ports (Postgres 55450, anvil 8555, hub 8412/8413; `DEMO_*_PORT`, `DEMO_GATEWAY_ADDR`): give a second clone or worktree its own project and ports.
+
+```sh
+make demo                     # build what is missing, run, tear down; logs in demo/out/
+DEMO_OFFLINE=1 make demo      # fail instead of downloading anything (GOPROXY=off, compose --pull never, no hub clone or build)
+DEMO_KEEP=1 make demo         # leave the stack up afterwards; make demo-down removes it
+DEMO_PACE=1500ms make demo    # pause after each PASS, for recording (docs/demo.tape for vhs)
+```
+
+**The Rust hub image** is built once, from `HUB_REPO_DIR` if it is an x402-batch-settlement-rs checkout (default: the sibling directory `../x402-batch-settlement-rs`), otherwise from a clone of the tag `v0.0.2` into `.cache/`, and tagged with what it was built from: `x402-hub:` + `git describe --tags --always --dirty` of the source (`x402-hub:v0.0.2` for a clean v0.0.2), so a checkout at another commit or with local changes gets its own image instead of reusing a mislabelled one. The clone is pinned, but it needs the network the first time; with `DEMO_OFFLINE=1` a missing hub image is an error, not a build. After that first build the demo needs no network: offline means the hub image, `postgres:17.12`, the foundry image and the Go module cache are already on the machine.
+
+**Time, measured on 2026-12-09** (M1 Pro laptop, Docker Desktop), from a fresh clone of this repository:
+
+| caches | `make demo` total | of which: stack up + build | demo |
+|---|---|---|---|
+| docker images (incl. hub) + Go modules + Go build cache, `DEMO_OFFLINE=1` | **83 s** (re-run after the review changes, 13 checks: 83 s) | 18 s (19 s) | 63 s (62 s) |
+| same, empty Go build cache | 113 s | 49 s | 63 s |
+
+A completely cold machine also needs: the Go modules (about 1.0 GB in the module cache, 2.7 min to download and build here); the images `postgres:17.12` (0.5 GB) and foundry v1.10.1 (0.56 GB); and the hub image build, 2.8 min with its base images present plus the `rust:1.100.1-bookworm` base image (1.5 GB) on first use. Depending on the connection that is 6–10 minutes once, so the ≤ 5 min target holds from the second run on, not for the very first.
 
 ## Quick start
 
@@ -410,7 +447,7 @@ The k6 script `loadtest/k6/fetch.js` drives the gateway's `POST /v1/fetch`. Each
 The load is **closed loop**: each virtual user (VU) sends its next request when the previous one is answered, so req/s ≈ VUs / mean latency, and a single number only describes one concurrency. `make load` therefore takes a list of VU counts. Each run starts a fresh gateway with fresh agents, runs a 10 s unmeasured warm-up (pool and keep-alive connections), then measures for 60 s, and records the CPU time of the gateway process and of the Postgres container and Postgres's `xact_commit`.
 
 - `many`: each VU pays as its own agent (its own wallet and budget row), so no agent ever has two requests in flight. This measures how the gateway scales across agents.
-- `one`: every VU pays as the same agent. Its reservations serialize on that agent's budget row (`FOR UPDATE`, I2), the wallet's advisory lock, and the wallet balance read under both. This measures the per-agent ceiling.
+- `one`: every VU pays as the same agent. Its reservations serialize on that agent's budget row (`FOR UPDATE`, I2), the wallet's advisory lock, and the wallet balance read under both (one row of `ledger_account_balances` since I8). This measures the per-agent ceiling.
 - `make bench-ledger` (`loadtest/ledgerbench`) measures the ledger directly, with no HTTP. `cycle` runs a payment's ledger work as separate transactions: intent, hold, then post as settled. `fund` runs one 2-entry deposit posting, which takes no wallet lock and reads no balance, so it is the raw write rate, not the hold path that limits payments. Both use 16 workers on 16 wallets, then `cycle` runs again on one wallet with 0 to 300 000 earlier deposits.
 
 ```sh
@@ -443,29 +480,32 @@ On Linux the k6 container uses the host network. With Docker Desktop it reaches 
 | 64 | fresh | 74 | 426 ms | 3.05 s | 9.57 s | 17.2 s | 4 486 |
 | 32 | 100 000 earlier deposits | **43** | 752 ms | 800 ms | 834 ms | 873 ms | 2 592 |
 
-Ledger benchmark, 16 workers:
+Ledger benchmark, 16 workers. Re-measured on 2026-12-09 for I8 (after the review hardening of migration `00008`) on the same laptop and setup, with v0.0.8 (holds sum the history) run interleaved in the same session. The machine was busy with other work (load average 20–50), so only runs of one row compare, and single runs vary by ±15%. Raw outputs, in run order with the load average: [`loadtest/results/2026-12-09/`](loadtest/results/2026-12-09/).
 
-| run | wallets | history per wallet | postings/s | payments/s | p50 | p95 | p99 |
-|---|---|---|---|---|---|---|---|
-| `cycle` (intent + hold + post) | 16 | fresh | **977** | 488 | 13.8 ms | 17.7 ms | 22.0 ms |
-| `cycle` | 16 | 20 000 | 782 | 391 | 17.4 ms | 23.7 ms | 28.4 ms |
-| `fund` (one deposit, no lock, no balance read) | 16 | fresh | 1 848 | — | 8.4 ms | 11.0 ms | 15.3 ms |
-| `cycle` | 1 | fresh | 363 | 182 | 69 ms | 84 ms | 97 ms |
-| `cycle` | 1 | 20 000 | 266 | 133 | 98 ms | 118 ms | 130 ms |
-| `cycle` | 1 | 100 000 | 129 | 64 | 225 ms | 246 ms | 266 ms |
-| `cycle` | 1 | 300 000 | 52 | 26 | 581 ms | 625 ms | 636 ms |
+| run | wallets | history per wallet | postings/s, I8 (each run) | postings/s, v0.0.8 (each run) | p50 I8 / v0.0.8 (first run) |
+|---|---|---|---|---|---|
+| `cycle` (intent + hold + post) | 16 | fresh | 759, 684, 704 | 751, 679, 709 | 17.0 / 16.5 ms |
+| `fund` (one deposit, no lock, no balance read) | 16 | fresh | 1 107, 1 223, 1 262 | 1 138, 1 164, 1 254 | 12.1 / 11.9 ms |
+| `cycle` | 1 | fresh | 240, 301, 326 | 330, 323 | 82 / 73 ms |
+| `cycle` | 1 | 20 000 | 302 | 245 | 78 / 103 ms |
+| `cycle` | 1 | 100 000 | 105¹, 326, 331 | 120, 122 | 95 / 239 ms |
+| `cycle` | 1 | 300 000 | **291, 335** | **51** | 75 / 583 ms |
+
+¹ p50 95 ms but p99 0.9 s, a burst of noise in the first run; the two later runs gave p99 126 and 113 ms.
+
+For I7 (v0.0.8, a faster day) the same runs gave 977 (`cycle`, 16 wallets), 1 848 (`fund`), and 363 / 266 / 129 / 52 postings/s on one wallet with 0 / 20k / 100k / 300k earlier deposits.
 
 Latencies in the ledger table are per posting transaction. A posting is one ledger transaction with 2 entries.
 
 How to read these numbers:
 
 - **One agent has a ceiling of about 70 to 80 paid requests per second on this machine, whatever the concurrency.** Adding VUs only adds queueing: at 8 VUs `one` already runs at its ceiling, and at 64 VUs the waits become very uneven (p50 0.4 s, p99 9.6 s). The serialized part is about 13 ms per payment: the budget row lock, the wallet advisory lock and the balance read. It does not use much CPU (about 0.4 cores for the gateway and as much for Postgres). This is the cost of I2 (no overspend under concurrency). An agent that needs more must be split into several agents.
-- **A hold reads the wallet's whole ledger history.** `ledger.Hold` sums every entry of the wallet account while it holds both locks, so the per-wallet rate falls as history grows: 363 → 52 postings/s from a fresh wallet to 300 000 earlier deposits, and `one` falls from 69 to 43 req/s with 100 000. The `many` and fresh-wallet figures above describe **new wallets**. A long-lived agent is slower in proportion to its history. A running balance per account is the fix, and it is not done yet (see below).
+- **Since I8 a hold no longer reads the wallet's history.** Up to v0.0.8 `ledger.Hold` summed every entry of the wallet while it held both locks: 363 → 52 postings/s from a fresh wallet to 300 000 earlier deposits, and the k6 `one` scenario fell from 69 to 43 req/s with 100 000. Migration `00008` adds `ledger_account_balances`, one row per wallet/held/escrow account kept by a trigger in the same transaction, and the hold reads that row under the same lock: one wallet now runs at about 300–335 postings/s whether it has 0 or 300 000 earlier deposits, while v0.0.8 fell from about 325 to 51 in the same session. The extra row update per entry statement does not show in `fund` or `cycle` with 16 wallets: three interleaved runs each are within noise of v0.0.8 (an earlier single-run comparison that suggested 9% fewer `fund` postings/s did not reproduce). The end-to-end k6 `one` run with 100 000 deposits was repeated on 2026-12-09 but is not conclusive: 39 and 27 req/s in two runs, against 47 for a fresh wallet in the same session, with long tails (p99 3–5 s) on a machine that was noisy that day. The ledger benchmark isolates the hold and is flat; what else in the HTTP path still depends on history is not established yet.
 - **`many` scales sublinearly and nothing is CPU-bound.** Going from 8 to 64 VUs doubles throughput (194 → 387 req/s) while p50 rises from 40 to 152 ms. At 64 VUs the gateway process (gateway, demo seller and mock facilitator together) used 1.2 cores and Postgres 3.2 of the VM's 8. The limit is latency per request (round trips to Postgres through the Docker Desktop VM, commits), not a saturated core. Separate runs of the 32-VU `many` scenario on this laptop gave between 331 and 386 req/s.
 - **Each paid request is 6 Postgres transactions** (`xact_commit` per request, read-only included): the agent lookup by API key (read), `idempotency.Begin`, the reservation (budget lock, policy, intent, authorization, ledger hold), signing, loading the accepted requirements (read), and recording the submission. 4 of them write. The run with 100 000 deposits of history measured 8.0 per request. The extra commits were not explained (likely background autovacuum and analyze on the bulk-loaded tables).
 - **None of this is a production figure.** The run uses a laptop, Postgres in a VM on tmpfs, and a mock facilitator. A real facilitator adds its settlement latency (seconds onchain) to every request. The indexer, finality poller, recon and batch-settlement path were not under load.
 
-Not done yet: the hold's balance is a sum over the wallet's history, as shown above. A running balance per wallet account, kept under the same lock, would make it constant. That changes the no-overspend path (I2) and needs a migration, so it is deferred to a later iteration.
+The balance projection is guarded like the ledger: only its `SECURITY DEFINER` triggers write it (a serving role that owns nothing cannot, not even through a trigger of its own on a temporary table, and cannot shadow it with a temporary table: `TestProjectionGuardedAgainstServingRole`), a negative balance is refused at COMMIT (`ledger_no_overdraft`), and `spendgate budgets-reconcile` and `spendgate recon run` (`ledger_projection_drift`) compare it with `SUM(entries)` (ADR-0004).
 
 ### End-to-end payment (offline)
 

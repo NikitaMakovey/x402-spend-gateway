@@ -15,8 +15,8 @@
 // ledger and with an open policy for the seller, and writes the gateway URL,
 // the seller URL and the agent API keys to -out (JSON, mode 0600) for k6.
 // Wallets start with one deposit; -history N adds N earlier deposits to each
-// (loadtest/history), to measure long-lived wallets: a hold sums the
-// wallet's whole ledger history.
+// (loadtest/history), to measure long-lived wallets (a hold reads the
+// balance projection, so history should not slow it down).
 // The finality poller, the indexer and the recovery job do not run: intents
 // stay submitted and their holds stay held (nothing settles without a
 // chain), which the unlimited policy and funding absorb.

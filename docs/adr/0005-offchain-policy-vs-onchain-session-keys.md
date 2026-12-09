@@ -43,7 +43,7 @@ Onchain enforcement (2–4) is the complementary model for the non-custodial var
   - Mitigations today: the narrow `SignIntent(intentID)` signer, which refuses intents without an open hold; the I4 indexer and reconciler, which detect the spend; a KMS or separate-process signer later.
   - With an onchain session key or delegation, a stolen gateway key could still spend only up to the onchain cap.
 - **Off-chain policy is only as good as its writers.** The database enforces the budget backstop for anyone who goes through the ledger:
-  - only the projection trigger writes `spent` and `held`;
+  - only the projection trigger writes `spent` and `held` (since I8 it runs as the owner, and the guard refuses a write from any other role's trigger: ADR-0004);
   - a hold of a budgeted agent must carry a period and needs a budget row, its intent must be `authorized` (a pending mandate reserves nothing), and its budget day is frozen once held;
   - the trigger checks every hold against the agent's active policy, not against the stored limits the application wrote: the policy version the intent was authorized under must be the active one, the origin listed with the `payTo` pinned, the amount within `per_payment_max`, `spent + held` within both `daily_max`, and an amount above `mandate_threshold` needs the intent's approved mandate, used in the same transaction;
   - an intent leaves `approval_required` only with an approved mandate that is consumed in the same transaction.

@@ -1,0 +1,26 @@
+host: Apple M1 Pro, 8 cores (6 performance + 2 efficiency), 16 GiB RAM, macOS 27.0.1
+docker: Docker Desktop, 8 CPUs, 8218316800 bytes
+postgres: 17.12, data on tmpfs (no disk fsync cost)
+ledgerbench mode=cycle workers=16 wallets=16 prefill=0 duration=20s
+  postings: 15176  (759 postings/s; 2 entries each)
+  payments: 7588  (379 payments/s: intent, hold, post)
+  posting transaction latency: p50 17.03ms  p95 26.24ms  p99 38.66ms  max 64.49ms
+ledgerbench mode=fund workers=16 wallets=16 prefill=0 duration=20s
+  postings: 22147  (1107 postings/s; 2 entries each)
+  posting transaction latency: p50 12.09ms  p95 24.99ms  p99 53.45ms  max 332.97ms
+ledgerbench mode=cycle workers=16 wallets=1 prefill=0 duration=10s
+  postings: 2396  (240 postings/s; 2 entries each)
+  payments: 1198  (120 payments/s: intent, hold, post)
+  posting transaction latency: p50 81.88ms  p95 176.99ms  p99 313.10ms  max 527.77ms
+ledgerbench mode=cycle workers=16 wallets=1 prefill=20000 duration=10s
+  postings: 3018  (302 postings/s; 2 entries each)
+  payments: 1509  (151 payments/s: intent, hold, post)
+  posting transaction latency: p50 77.68ms  p95 105.56ms  p99 148.66ms  max 180.57ms
+ledgerbench mode=cycle workers=16 wallets=1 prefill=100000 duration=10.002s
+  postings: 1050  (105 postings/s; 2 entries each)
+  payments: 525  (52 payments/s: intent, hold, post)
+  posting transaction latency: p50 95.33ms  p95 552.66ms  p99 926.38ms  max 1070.70ms
+ledgerbench mode=cycle workers=16 wallets=1 prefill=300000 duration=10s
+  postings: 2914  (291 postings/s; 2 entries each)
+  payments: 1457  (146 payments/s: intent, hold, post)
+  posting transaction latency: p50 75.21ms  p95 123.39ms  p99 154.26ms  max 214.66ms
